@@ -269,14 +269,29 @@ class _StagedAccountDemoState extends State<StagedAccountDemo> {
     _show(_Page.recoveryKey);
   }
 
+  StagedAccount _requireAccount() {
+    final account = _account;
+    final user = widget.auth.currentUser;
+    if (account == null ||
+        user == null ||
+        user.isAnonymous ||
+        user.uid != account.uid) {
+      throw StateError('The signed-in account changed. Sign in again.');
+    }
+    return account;
+  }
+
   Future<void> _unlock({required bool device}) async {
+    _requireAccount();
     final pin = _pin.text;
     final identity = device
         ? await _device.unlock(pin: pin)
         : await _identities.unlock(pin: pin, password: _password.text);
+    _requireAccount();
     if (!device && _rememberDevice && !kIsWeb) {
       await _device.enable(identity: identity, pin: pin);
     }
+    _requireAccount();
     if (!mounted) return;
     _password.clear();
     _pin.clear();
@@ -310,6 +325,7 @@ class _StagedAccountDemoState extends State<StagedAccountDemo> {
   }
 
   Future<void> _recoverWithDevice() async {
+    _requireAccount();
     if (_newPin.text != _confirmPin.text) {
       throw StateError('The PINs do not match.');
     }
@@ -322,10 +338,12 @@ class _StagedAccountDemoState extends State<StagedAccountDemo> {
       pin: newPin,
       password: password,
     );
+    _requireAccount();
     await _updateDeviceAfterCloudChange(
       () => _device.enable(identity: identity, pin: newPin),
       'updated. Retry using the previous device PIN',
     );
+    _requireAccount();
     if (!mounted) return;
     _password.clear();
     _pin.clear();
@@ -612,62 +630,54 @@ class _StagedAccountDemoState extends State<StagedAccountDemo> {
         ];
       case _Page.unlocked:
         return [
-          Text('Demo account unlocked: ${_account?.name ?? ''}'),
-          Text('Account code: ${_account?.code ?? ''}'),
-          const Text('The production app is not connected to this demo.'),
-          _button('Demo room invitations', () async {
-            final account = _account;
-            if (account == null ||
-                widget.auth.currentUser?.uid != account.uid) {
-              throw StateError('The signed-in account changed. Sign in again.');
-            }
-            await Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => StagedRoomInvitesDemo(
-                  auth: widget.auth,
-                  firestore: widget.firestore,
-                  account: account,
-                  functions: widget.functions,
-                  storage: widget.storage,
-                ),
-              ),
-            );
-            if (mounted && widget.auth.currentUser?.uid != account.uid) {
-              _account = null;
-              _show(_Page.loading);
-              await _refresh();
-            }
-          }),
-          _button('Lock', () async {
-            _show(_Page.unlock);
-          }),
-          _button('Sign out', _signOut),
+          const Text('The unlocked account is unavailable.'),
+          _button('Return to account', _refresh),
         ];
     }
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: cVoid,
-    body: SafeArea(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520),
-          child: ListView(
-            padding: const EdgeInsets.all(24),
-            children: [
-              const Text('LOCAL EMULATOR DEMO — no live accounts or data'),
-              const SizedBox(height: 20),
-              if (_busy) const LinearProgressIndicator(),
-              if (_error != null)
-                Text(_error!, style: const TextStyle(color: cEmber)),
-              if (_notice != null)
-                Text(_notice!, style: const TextStyle(color: cIce)),
-              ..._content(),
-            ],
+  Widget build(BuildContext context) {
+    final account = _account;
+    if (_page == _Page.unlocked && account != null) {
+      return StagedRoomInvitesDemo(
+        key: ValueKey(account.uid),
+        auth: widget.auth,
+        firestore: widget.firestore,
+        account: account,
+        functions: widget.functions,
+        storage: widget.storage,
+        onLock: () => _show(_Page.unlock),
+        onSignOut: _signOut,
+        onReturnToAccount: () async {
+          _account = null;
+          _show(_Page.loading);
+          await _run(_refresh);
+        },
+      );
+    }
+    return Scaffold(
+      backgroundColor: cVoid,
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: ListView(
+              padding: const EdgeInsets.all(24),
+              children: [
+                const Text('LOCAL EMULATOR DEMO — no live accounts or data'),
+                const SizedBox(height: 20),
+                if (_busy) const LinearProgressIndicator(),
+                if (_error != null)
+                  Text(_error!, style: const TextStyle(color: cEmber)),
+                if (_notice != null)
+                  Text(_notice!, style: const TextStyle(color: cIce)),
+                ..._content(),
+              ],
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

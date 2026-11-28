@@ -1857,21 +1857,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
             newContent: text,
             contentRuns: runs == null
                 ? null
-                : jsonEncode(
-                    runs
-                        .map(
-                          (r) => {
-                            'text': r.text,
-                            'bold': r.bold,
-                            'italic': r.italic,
-                            'underline': r.underline,
-                            'color': r.color,
-                            'size': r.size,
-                            'speaker': r.speaker,
-                          },
-                        )
-                        .toList(),
-                  ),
+                : encodeEditorRuns(runs),
             textColor:
                 _editingTextColor ??
                 _activeCharacter?.accentColor ??
@@ -1959,21 +1945,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
           content: text,
           contentRuns: runs == null
               ? null
-              : jsonEncode(
-                  runs
-                      .map(
-                        (r) => {
-                          'text': r.text,
-                          'bold': r.bold,
-                          'italic': r.italic,
-                          'underline': r.underline,
-                          'color': r.color,
-                          'size': r.size,
-                          'speaker': r.speaker,
-                        },
-                      )
-                      .toList(),
-                ),
+              : encodeEditorRuns(runs),
           quotedContent: quotedPost?.content.substring(
             0,
             min(100, quotedPost.content.length),

@@ -73,7 +73,10 @@ class StagedIdentityService {
     final profileRef = _firestore.collection('profiles_v2').doc(account.code);
     final identityRef = _identity(account.uid);
     _requireUser(account.uid);
-    await _firestore.runTransaction((transaction) async {
+    // Return validation errors to avoid FlutterFire's Android callback issue.
+    final error = await _firestore.runTransaction<StateError?>((
+      transaction,
+    ) async {
       final boundAccount = await transaction.get(accountRef);
       final profile = await transaction.get(profileRef);
       final existing = await transaction.get(identityRef);
@@ -82,7 +85,9 @@ class StagedIdentityService {
           profile.data()?['code'] != account.code ||
           profile.data()?.containsKey('publicKey') == true ||
           existing.exists) {
-        throw StateError('Identity keys already exist or the account changed.');
+        return StateError(
+          'Identity keys already exist or the account changed.',
+        );
       }
       transaction.set(identityRef, {
         'publicKey': material.publicKey,
@@ -90,7 +95,9 @@ class StagedIdentityService {
         'recoveryEnvelope': material.recoveryEnvelope,
       });
       transaction.update(profileRef, {'publicKey': material.publicKey});
+      return null;
     });
+    if (error != null) throw error;
     _requireUser(account.uid);
     return material.recoveryKey;
   }
@@ -176,7 +183,9 @@ class StagedIdentityService {
       password: password,
     );
     _requireUser(data.account.uid);
-    await _firestore.runTransaction((transaction) async {
+    final error = await _firestore.runTransaction<StateError?>((
+      transaction,
+    ) async {
       final snapshot = await transaction.get(_identity(data.account.uid));
       final current = snapshot.data();
       if (current?['publicKey'] != data.publicKey ||
@@ -190,12 +199,14 @@ class StagedIdentityService {
             current['pinEnvelope'] as Map<String, dynamic>,
             data.pin,
           )) {
-        throw StateError('Identity keys changed during recovery. Try again.');
+        return StateError('Identity keys changed during recovery. Try again.');
       }
       transaction.update(_identity(data.account.uid), {
         'pinEnvelope': newEnvelope,
       });
+      return null;
     });
+    if (error != null) throw error;
     _requireUser(data.account.uid);
     return identity;
   }
@@ -222,7 +233,9 @@ class StagedIdentityService {
       password: password,
     );
     _requireUser(data.account.uid);
-    await _firestore.runTransaction((transaction) async {
+    final error = await _firestore.runTransaction<StateError?>((
+      transaction,
+    ) async {
       final snapshot = await transaction.get(_identity(data.account.uid));
       final current = snapshot.data();
       if (current?['publicKey'] != data.publicKey ||
@@ -231,12 +244,14 @@ class StagedIdentityService {
             current!['pinEnvelope'] as Map<String, dynamic>,
             data.pin,
           )) {
-        throw StateError('Identity keys changed. Try again.');
+        return StateError('Identity keys changed. Try again.');
       }
       transaction.update(_identity(data.account.uid), {
         'pinEnvelope': envelope,
       });
+      return null;
     });
+    if (error != null) throw error;
     _requireUser(data.account.uid);
   }
 
@@ -263,7 +278,9 @@ class StagedIdentityService {
       recoveryKey: recoveryKey,
     );
     _requireUser(data.account.uid);
-    await _firestore.runTransaction((transaction) async {
+    final error = await _firestore.runTransaction<StateError?>((
+      transaction,
+    ) async {
       final snapshot = await transaction.get(_identity(data.account.uid));
       final current = snapshot.data();
       if (current?['publicKey'] != data.publicKey ||
@@ -277,12 +294,14 @@ class StagedIdentityService {
             current['recoveryEnvelope'] as Map<String, dynamic>,
             data.recovery,
           )) {
-        throw StateError('Identity keys changed. Try again.');
+        return StateError('Identity keys changed. Try again.');
       }
       transaction.update(_identity(data.account.uid), {
         'recoveryEnvelope': envelope,
       });
+      return null;
     });
+    if (error != null) throw error;
     _requireUser(data.account.uid);
     return recoveryKey;
   }

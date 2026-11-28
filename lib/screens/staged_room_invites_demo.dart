@@ -20,13 +20,22 @@ class StagedRoomInvitesDemo extends StatefulWidget {
     required this.account,
     this.functions,
     this.storage,
-  });
+    this.onLock,
+    this.onSignOut,
+    this.onReturnToAccount,
+  }) : assert(
+         (onLock == null && onSignOut == null && onReturnToAccount == null) ||
+             (onLock != null && onSignOut != null && onReturnToAccount != null),
+       );
 
   final FirebaseAuth auth;
   final FirebaseFirestore firestore;
   final StagedAccount account;
   final FirebaseFunctions? functions;
   final FlutterSecureStorage? storage;
+  final VoidCallback? onLock;
+  final Future<void> Function()? onSignOut;
+  final Future<void> Function()? onReturnToAccount;
 
   @override
   State<StagedRoomInvitesDemo> createState() => _StagedRoomInvitesDemoState();
@@ -42,6 +51,7 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
   String? _notice;
   bool _busy = false;
   bool _invalidated = false;
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -72,10 +82,32 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
       _invalidated = true;
       _invitations = [];
       _rooms = [];
+      _loaded = false;
       _partner.clear();
       _notice = null;
       _error = message;
     });
+  }
+
+  bool _hasCurrentAccount() {
+    final user = widget.auth.currentUser;
+    return user != null && !user.isAnonymous && user.uid == widget.account.uid;
+  }
+
+  void _lockHome() {
+    if (!_hasCurrentAccount()) {
+      _invalidate('The signed-in account changed. Return and sign in again.');
+      return;
+    }
+    widget.onLock!();
+  }
+
+  Future<void> _signOutHome() async {
+    if (!_hasCurrentAccount()) {
+      _invalidate('The signed-in account changed. Return and sign in again.');
+      return;
+    }
+    await widget.onSignOut!();
   }
 
   @override
@@ -85,8 +117,11 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
     super.dispose();
   }
 
-  Future<void> _run(Future<void> Function() action) async {
-    if (_busy || _invalidated) return;
+  Future<void> _run(
+    Future<void> Function() action, {
+    bool allowInvalidated = false,
+  }) async {
+    if (_busy || (_invalidated && !allowInvalidated)) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -95,11 +130,17 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
     try {
       await action();
     } on FirebaseException catch (error) {
-      if (mounted) setState(() => _error = error.message ?? error.code);
+      if (mounted && (!_invalidated || allowInvalidated)) {
+        setState(() => _error = error.message ?? error.code);
+      }
     } on StateError catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted && (!_invalidated || allowInvalidated)) {
+        setState(() => _error = error.message);
+      }
     } on ArgumentError catch (error) {
-      if (mounted) setState(() => _error = error.message.toString());
+      if (mounted && (!_invalidated || allowInvalidated)) {
+        setState(() => _error = error.message.toString());
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -112,6 +153,7 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
     setState(() {
       _invitations = invites;
       _rooms = rooms;
+      _loaded = true;
     });
   }
 
@@ -132,7 +174,11 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Demo room invitations')),
+    appBar: AppBar(
+      title: Text(
+        widget.onLock == null ? 'Demo room invitations' : 'Demo home',
+      ),
+    ),
     body: SafeArea(
       child: Center(
         child: ConstrainedBox(
@@ -142,8 +188,36 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
             children: [
               const Text('LOCAL EMULATOR DEMO — no live accounts or data'),
               const SizedBox(height: 12),
+              if (widget.onLock != null && !_invalidated)
+                Text('Demo account unlocked: ${widget.account.name}'),
               if (!_invalidated)
                 SelectableText('Your account code: ${widget.account.code}'),
+              if (widget.onLock != null)
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    OutlinedButton(
+                      onPressed: _invalidated ? null : _lockHome,
+                      child: const Text('Lock'),
+                    ),
+                    OutlinedButton(
+                      onPressed: _busy || _invalidated
+                          ? null
+                          : () => _run(_signOutHome),
+                      child: const Text('Sign out'),
+                    ),
+                  ],
+                ),
+              if (_invalidated && widget.onReturnToAccount != null)
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => _run(
+                          widget.onReturnToAccount!,
+                          allowInvalidated: true,
+                        ),
+                  child: const Text('Return to account'),
+                ),
               const Text(
                 'Share your code with your partner and verify their code before sending an invitation.',
               ),
@@ -179,7 +253,8 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
                 'Invitations',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
-              if (_invitations.isEmpty) const Text('No invitations loaded.'),
+              if (_loaded && _invitations.isEmpty)
+                const Text('No invitations loaded.'),
               for (final invite in _invitations)
                 Card(
                   child: Padding(
@@ -217,7 +292,7 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
                 ),
               const SizedBox(height: 16),
               Text('Rooms', style: Theme.of(context).textTheme.titleLarge),
-              if (_rooms.isEmpty) const Text('No rooms loaded.'),
+              if (_loaded && _rooms.isEmpty) const Text('No rooms loaded.'),
               for (final room in _rooms)
                 Card(
                   child: Padding(
@@ -281,7 +356,7 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
                                       ),
                                     ),
                                   ),
-                            child: const Text('View published demo story'),
+                            child: const Text('Open demo room'),
                           ),
                       ],
                     ),

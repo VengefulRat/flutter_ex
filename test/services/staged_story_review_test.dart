@@ -64,10 +64,66 @@ class _Functions extends Fake implements FirebaseFunctions {
 
   @override
   HttpsCallable httpsCallable(String name, {HttpsCallableOptions? options}) {
+    if (name == 'startStagedRestore') return _StartCallable(this);
     if (name != 'finalizeStagedRestore') {
       throw StateError('Unexpected function.');
     }
     return _Callable(this);
+  }
+}
+
+class _StartCallable extends Fake implements HttpsCallable {
+  _StartCallable(this.functions);
+  final _Functions functions;
+
+  @override
+  Future<HttpsCallableResult<T>> call<T>([dynamic parameters]) async {
+    final store = functions.store;
+    final room = 'sessions_v2/${parameters['sessionId']}';
+    final livePath = '$room/posts';
+    final version = await store.runTransaction<int>((transaction) async {
+      final ref = store
+          .collection('sessions_v2')
+          .doc(parameters['sessionId'] as String)
+          .collection('restore')
+          .doc('state');
+      final current = (await transaction.get(ref)).data();
+      store.beforeQuery?.call(livePath);
+      if (store.documents.keys.any((path) => path.startsWith('$livePath/'))) {
+        throw FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: 'The room already has posts. Use an empty room.',
+        );
+      }
+      if (current != null &&
+          (current['importerCode'] != parameters['importerCode'] ||
+              current['reviewerCode'] != parameters['reviewerCode'] ||
+              ![
+                'uploading',
+                'verifying',
+                'rejected',
+                'cancelled',
+              ].contains(current['status']))) {
+        throw FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: 'The existing restore cannot be restarted.',
+        );
+      }
+      final version = current == null
+          ? 0
+          : (current['reviewVersion'] as int) + 1;
+      transaction.set(ref, {
+        'status': 'uploading',
+        'importerCode': parameters['importerCode'],
+        'reviewerCode': parameters['reviewerCode'],
+        'postCount': parameters['postCount'],
+        'metadataCount': parameters['metadataCount'],
+        'reviewVersion': version,
+        'decisionVersion': current?['decisionVersion'] ?? 0,
+      });
+      return version;
+    });
+    return _Result<T>({'reviewVersion': version} as T);
   }
 }
 
@@ -185,6 +241,9 @@ class _Collection extends Fake
       _Document(store, '${this.path}/$path');
 
   @override
+  Query<Map<String, dynamic>> limit(int limit) => _LimitedQuery(this, limit);
+
+  @override
   Future<QuerySnapshot<Map<String, dynamic>>> get([GetOptions? options]) async {
     if (options?.source != Source.server) {
       throw StateError('Expected server read.');
@@ -201,6 +260,19 @@ class _Collection extends Fake
             _Document(store, entry.key),
           ),
     ], _Metadata(store.pending, store.cached));
+  }
+}
+
+class _LimitedQuery extends Fake implements Query<Map<String, dynamic>> {
+  _LimitedQuery(this.collection, this.maxDocs);
+
+  final _Collection collection;
+  final int maxDocs;
+
+  @override
+  Future<QuerySnapshot<Map<String, dynamic>>> get([GetOptions? options]) async {
+    final result = await collection.get(options);
+    return _QuerySnapshot(result.docs.take(maxDocs).toList(), result.metadata);
   }
 }
 
@@ -281,6 +353,7 @@ class _Firestore extends Fake implements FirebaseFirestore {
   int batchCount = 0;
   int? failBatchAt;
   int transactionCount = 0;
+  int completedTransactions = 0;
   void Function(int)? beforeTransaction;
   void Function(String)? beforeQuery;
 
@@ -301,6 +374,7 @@ class _Firestore extends Fake implements FirebaseFirestore {
     beforeTransaction?.call(transactionCount);
     final transaction = _Transaction(this);
     final result = await transactionHandler(transaction);
+    completedTransactions++;
     documents.addAll(transaction.sets);
     for (final entry in transaction.updates.entries) {
       documents[entry.key]!.addAll(entry.value);
@@ -488,6 +562,16 @@ void main() {
     );
   });
 
+  test('upload rejects a different functions project', () {
+    expect(
+      () => StagedStoryUploadService(
+        firestore,
+        functions: _Functions(_Firestore('demo-other')),
+      ),
+      throwsStateError,
+    );
+  });
+
   test('stages the backup and loads the frozen posts for review', () async {
     firestore.documents.clear();
     firestore.documents['sessions_v2/room'] = {
@@ -514,7 +598,7 @@ void main() {
         }),
       ],
     );
-    await StagedStoryUploadService(firestore).stage(
+    await StagedStoryUploadService(firestore, functions: functions).stage(
       sessionId: 'room',
       importerCode: 'importer',
       reviewerCode: 'reviewer',
@@ -616,17 +700,18 @@ void main() {
           }),
       ],
     );
-    Future<void> stage() => StagedStoryUploadService(firestore).stage(
-      sessionId: 'room',
-      importerCode: 'importer',
-      reviewerCode: 'reviewer',
-      backup: backup,
-      authorCodes: {'old': 'importer'},
-      encrypt: (_) async => {
-        'cipher': base64.encode(List.filled(16, 0)),
-        'iv': base64.encode(List.filled(12, 0)),
-      },
-    );
+    Future<void> stage() =>
+        StagedStoryUploadService(firestore, functions: functions).stage(
+          sessionId: 'room',
+          importerCode: 'importer',
+          reviewerCode: 'reviewer',
+          backup: backup,
+          authorCodes: {'old': 'importer'},
+          encrypt: (_) async => {
+            'cipher': base64.encode(List.filled(16, 0)),
+            'iv': base64.encode(List.filled(12, 0)),
+          },
+        );
     firestore.failBatchAt = 2;
     await expectLater(stage(), throwsStateError);
     expect(firestore.documents[statePath]!['status'], 'uploading');
@@ -694,7 +779,7 @@ void main() {
         );
       }
 
-      await StagedStoryUploadService(firestore).stage(
+      await StagedStoryUploadService(firestore, functions: functions).stage(
         sessionId: 'room',
         importerCode: 'importer',
         reviewerCode: 'reviewer',
@@ -760,17 +845,18 @@ void main() {
           }),
         ],
       );
-      Future<void> stage() => StagedStoryUploadService(firestore).stage(
-        sessionId: 'room',
-        importerCode: 'importer',
-        reviewerCode: 'reviewer',
-        backup: backup,
-        authorCodes: {'old': 'importer'},
-        encrypt: (_) async => {
-          'cipher': base64.encode(List.filled(16, 0)),
-          'iv': base64.encode(List.filled(12, 0)),
-        },
-      );
+      Future<void> stage() =>
+          StagedStoryUploadService(firestore, functions: functions).stage(
+            sessionId: 'room',
+            importerCode: 'importer',
+            reviewerCode: 'reviewer',
+            backup: backup,
+            authorCodes: {'old': 'importer'},
+            encrypt: (_) async => {
+              'cipher': base64.encode(List.filled(16, 0)),
+              'iv': base64.encode(List.filled(12, 0)),
+            },
+          );
       await expectLater(stage(), throwsFormatException);
       expect(firestore.documents.containsKey(statePath), isFalse);
       backup.posts.single.data['createdAt'] = Timestamp(1, 0);
@@ -783,7 +869,7 @@ void main() {
       expect(firestore.documents[statePath]!['status'], 'verifying');
       firestore.beforeTransaction = null;
       await stage();
-      expect(firestore.documents[statePath]!['reviewVersion'], 3);
+      expect(firestore.documents[statePath]!['reviewVersion'], 4);
       expect(firestore.documents[statePath]!['status'], 'review');
     },
   );
@@ -808,17 +894,18 @@ void main() {
           }),
         ],
       );
-      Future<void> stage() => StagedStoryUploadService(firestore).stage(
-        sessionId: 'room',
-        importerCode: 'importer',
-        reviewerCode: 'reviewer',
-        backup: backup,
-        authorCodes: {'old': 'importer'},
-        encrypt: (_) async => {
-          'cipher': base64.encode(List.filled(16, 0)),
-          'iv': base64.encode(List.filled(12, 0)),
-        },
-      );
+      Future<void> stage() =>
+          StagedStoryUploadService(firestore, functions: functions).stage(
+            sessionId: 'room',
+            importerCode: 'importer',
+            reviewerCode: 'reviewer',
+            backup: backup,
+            authorCodes: {'old': 'importer'},
+            encrypt: (_) async => {
+              'cipher': base64.encode(List.filled(16, 0)),
+              'iv': base64.encode(List.filled(12, 0)),
+            },
+          );
       firestore.beforeQuery = (path) {
         if (path == postsPath &&
             firestore.documents[statePath]?['status'] == 'verifying') {
@@ -831,6 +918,118 @@ void main() {
       await stage();
       expect(firestore.documents[statePath]!['status'], 'review');
       expect(firestore.documents['$postsPath/post']!['authorName'], 'Writer');
+    },
+  );
+
+  test(
+    'populated rooms are not frozen and can retry after posts are removed',
+    () async {
+      firestore.documents.clear();
+      firestore.documents['sessions_v2/room'] = {
+        'participants': ['importer', 'reviewer'],
+      };
+      const livePath = 'sessions_v2/room/posts/existing';
+      final existing = {'content': 'existing'};
+      firestore.documents[livePath] = existing;
+      final backup = RpStoryBackup(
+        sessionId: 'old-room',
+        exportedAt: DateTime.utc(2026),
+        session: {},
+        posts: [],
+      );
+      final uploader = StagedStoryUploadService(
+        firestore,
+        functions: functions,
+      );
+      Future<void> stage() => uploader.stage(
+        sessionId: 'room',
+        importerCode: 'importer',
+        reviewerCode: 'reviewer',
+        backup: backup,
+        authorCodes: {},
+        encrypt: (_) async => {
+          'cipher': base64.encode(List.filled(16, 0)),
+          'iv': base64.encode(List.filled(12, 0)),
+        },
+      );
+      await expectLater(stage(), throwsA(isA<FirebaseFunctionsException>()));
+      expect(firestore.documents[statePath], isNull);
+      expect(firestore.documents[livePath], existing);
+      expect(
+        firestore.documents.keys.where(
+          (path) => path.startsWith('$postsPath/'),
+        ),
+        isEmpty,
+      );
+      firestore.documents.remove(livePath);
+      firestore.beforeQuery = (path) {
+        if (path == 'sessions_v2/room/posts') {
+          firestore.documents[livePath] = existing;
+        }
+      };
+      await expectLater(stage(), throwsA(isA<FirebaseFunctionsException>()));
+      expect(firestore.documents[statePath], isNull);
+      expect(firestore.documents[livePath], existing);
+      firestore.beforeQuery = null;
+      firestore.documents.remove(livePath);
+      await stage();
+      expect(firestore.documents[statePath]!['status'], 'review');
+      await expectLater(
+        uploader.cancel(sessionId: 'room', importerCode: 'importer'),
+        throwsStateError,
+      );
+    },
+  );
+
+  test(
+    'a superseded uploader cannot advance the new upload to review',
+    () async {
+      firestore.documents.clear();
+      firestore.documents['sessions_v2/room'] = {
+        'participants': ['importer', 'reviewer'],
+      };
+      final uploader = StagedStoryUploadService(
+        firestore,
+        functions: functions,
+      );
+      final backup = RpStoryBackup(
+        sessionId: 'old-room',
+        exportedAt: DateTime.utc(2026),
+        session: {},
+        posts: [],
+      );
+      firestore.beforeQuery = (path) {
+        if (path == postsPath) {
+          firestore.documents[statePath]!['reviewVersion'] = 1;
+        }
+      };
+      await expectLater(
+        uploader.stage(
+          sessionId: 'room',
+          importerCode: 'importer',
+          reviewerCode: 'reviewer',
+          backup: backup,
+          authorCodes: {},
+          encrypt: (_) async => {
+            'cipher': base64.encode(List.filled(16, 0)),
+            'iv': base64.encode(List.filled(12, 0)),
+          },
+        ),
+        throwsStateError,
+      );
+      expect(firestore.documents[statePath]!['status'], 'uploading');
+      firestore.beforeQuery = null;
+      await expectLater(
+        uploader.cancel(
+          sessionId: 'room',
+          importerCode: 'importer',
+          expectedVersion: 0,
+        ),
+        throwsStateError,
+      );
+      expect(firestore.documents[statePath]!['status'], 'uploading');
+      await uploader.cancel(sessionId: 'room', importerCode: 'importer');
+      expect(firestore.documents[statePath]!['status'], 'cancelled');
     },
   );
 
@@ -861,6 +1060,39 @@ void main() {
       firestore: firestore,
       functions: functions,
     );
+    expect(
+      await restore.loadRoomPosts(sessionId: 'room', identity: alice),
+      isEmpty,
+    );
+    expect(firestore.documents['sessions_v2/room/keys/alice'], isNotNull);
+    expect(firestore.documents['sessions_v2/room/keys/bob'], isNotNull);
+    await expectLater(
+      restore.loadPublishedPosts(sessionId: 'room', identity: alice),
+      throwsStateError,
+    );
+    final completedTransactions = firestore.completedTransactions;
+    final bobPublic = firestore.documents['profiles_v2/bob']!['publicKey'];
+    firestore.beforeTransaction = (_) {
+      firestore.documents['profiles_v2/bob']!['publicKey'] = 'changed';
+    };
+    await expectLater(
+      restore.loadRoomPosts(sessionId: 'room', identity: alice),
+      throwsStateError,
+    );
+    expect(firestore.completedTransactions, completedTransactions + 1);
+    firestore.beforeTransaction = null;
+    firestore.documents['profiles_v2/bob']!['publicKey'] = bobPublic;
+    firestore.beforeQuery = (path) {
+      if (path == 'sessions_v2/room/posts') {
+        firestore.documents[statePath] = {'status': 'uploading'};
+      }
+    };
+    await expectLater(
+      restore.loadRoomPosts(sessionId: 'room', identity: alice),
+      throwsStateError,
+    );
+    firestore.beforeQuery = null;
+    firestore.documents.remove(statePath);
     final backup = RpStoryBackup(
       sessionId: 'old-room',
       exportedAt: DateTime.utc(2026),
@@ -888,6 +1120,10 @@ void main() {
     expect(firestore.documents['$postsPath/post']!['content'], isNot('Story'));
     await expectLater(
       restore.loadPublishedPosts(sessionId: 'room', identity: alice),
+      throwsStateError,
+    );
+    await expectLater(
+      restore.loadRoomPosts(sessionId: 'room', identity: alice),
       throwsStateError,
     );
     auth.user = _User('bob-uid');
@@ -932,6 +1168,20 @@ void main() {
       identity: bob,
     );
     expect(bobPosts, alicePosts);
+    expect(
+      await restore.loadRoomPosts(sessionId: 'room', identity: bob),
+      bobPosts,
+    );
+    firestore.documents[statePath]!['status'] = 'rejected';
+    expect(
+      await restore.loadRoomPosts(sessionId: 'room', identity: bob),
+      bobPosts,
+    );
+    await expectLater(
+      restore.loadPublishedPosts(sessionId: 'room', identity: bob),
+      throwsStateError,
+    );
+    firestore.documents[statePath]!['status'] = 'completed';
     await expectLater(
       restore.loadPublishedPosts(sessionId: 'room', identity: alice),
       throwsStateError,

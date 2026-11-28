@@ -7,7 +7,7 @@ const project = 'demo-lore-migration';
 const base = `http://127.0.0.1:18764/v1/projects/${project}/databases/(default)/documents`;
 const documentPrefix = `projects/${project}/databases/(default)/documents/`;
 
-function token(uid, provider = 'password') {
+function token(uid, provider = 'password', authAgeSeconds = 0) {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
   return `${encode({ alg: 'none', typ: 'JWT' })}.${encode({
@@ -17,7 +17,7 @@ function token(uid, provider = 'password') {
     user_id: uid,
     iat: now,
     exp: now + 3600,
-    auth_time: now,
+    auth_time: now - authAgeSeconds,
     firebase: { sign_in_provider: provider, identities: {} },
   })}.`;
 }
@@ -34,15 +34,26 @@ function field(value) {
   if (value === null) return { nullValue: null };
   if (typeof value === 'boolean') return { booleanValue: value };
   if (Number.isSafeInteger(value)) return { integerValue: String(value) };
+  if (typeof value === 'object') return { mapValue: { fields: fields(value) } };
   return { stringValue: value };
 }
 
-async function request(path, { uid, provider, admin = false, method = 'GET', body } = {}) {
+function identityData(publicKey) {
+  const nonce = Buffer.alloc(12).toString('base64');
+  const ciphertext = Buffer.alloc(48).toString('base64');
+  return {
+    publicKey,
+    pinEnvelope: { version: 2, salt: Buffer.alloc(16).toString('base64'), nonce, ciphertext },
+    recoveryEnvelope: { version: 1, nonce, ciphertext },
+  };
+}
+
+async function request(path, { uid, provider, authAgeSeconds, admin = false, method = 'GET', body } = {}) {
   const response = await fetch(`${base}${path}`, {
     method,
     headers: {
       ...(admin ? { Authorization: 'Bearer owner' } :
-        uid ? { Authorization: `Bearer ${token(uid, provider)}` } : {}),
+        uid ? { Authorization: `Bearer ${token(uid, provider, authAgeSeconds)}` } : {}),
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -54,8 +65,12 @@ function write(path, data) {
   return { update: { name: documentPrefix + path, fields: fields(data) } };
 }
 
-async function commit(uid, writes, provider) {
-  return request(':commit', { uid, provider, method: 'POST', body: { writes } });
+async function commit(uid, writes, provider, authAgeSeconds) {
+  return request(':commit', { uid, provider, authAgeSeconds, method: 'POST', body: { writes } });
+}
+
+async function adminCommit(writes) {
+  return request(':commit', { admin: true, method: 'POST', body: { writes } });
 }
 
 function registration(uid, code, discoverable = true) {
@@ -114,7 +129,8 @@ test('new accounts bind a code to one password identity', async () => {
 test('private account data and diary entries are owner-only', async () => {
   const privateData = write('private_v2/alice/data/secrets', { pinHash: 'secret' });
   const diary = write('private_v2/alice/diary/entry', { text: 'private' });
-  expectStatus(await commit('alice', [privateData, diary]), 200);
+  const nested = write('private_v2/alice/data/secrets/history/entry', { text: 'private' });
+  expectStatus(await commit('alice', [privateData, diary, nested]), 200);
   expectStatus(await request('/private_v2/alice/diary/entry', { uid: 'alice' }), 200);
   expectStatus(await request('/private_v2/alice/data/secrets', { uid: 'bob' }), 403);
   expectStatus(await commit('bob', [privateData]), 403);
@@ -152,11 +168,63 @@ test('identity public keys are bound atomically and cannot be replaced', async (
     displayNameOriginal: 'Alice', isDiscoverable: true, publicKey: key,
   };
   const profileWrite = write(`profiles_v2/${code}`, profile);
-  const identityWrite = write('private_v2/alice/data/identity', { publicKey: key });
+  const identity = identityData(key);
+  const identityPath = 'private_v2/alice/data/identity';
+  const identityWrite = write(identityPath, identity);
   expectStatus(await commit('alice', [profileWrite]), 403);
+  expectStatus(await commit('alice', [identityWrite]), 403);
+  expectStatus(await commit('alice', [profileWrite, identityWrite], 'password', 300), 403);
+  expectStatus(await commit('alice', [profileWrite, identityWrite], 'password', -30), 403);
   expectStatus(await commit('bob', [profileWrite, identityWrite]), 403);
+  expectStatus(await commit('alice', [
+    profileWrite,
+    write(identityPath, identityData(Buffer.alloc(32, 2).toString('base64'))),
+  ]), 403);
+  expectStatus(await commit('alice', [
+    profileWrite, write(identityPath, { publicKey: key }),
+  ]), 403);
   expectStatus(await commit('alice', [profileWrite, identityWrite]), 200);
+  expectStatus(await commit('alice', [
+    write(`profiles_v2/${code}`, { ...profile, displayNameOriginal: 'ALICE' }),
+  ], 'password', 301), 200);
+  expectStatus(await commit('alice', [profileWrite], 'password', 301), 200);
   expectStatus(await request('/private_v2/alice/data/identity', { uid: 'bob' }), 403);
+  expectStatus(await commit('alice', [{ delete: documentPrefix + identityPath }]), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity, publicKey: Buffer.alloc(32, 2).toString('base64'),
+  })]), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity, pinEnvelope: { ...identity.pinEnvelope, salt: 'invalid' },
+  })]), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity, pinEnvelope: { ...identity.pinEnvelope, salt: `${'A'.repeat(21)}B==` },
+  })]), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity, pinEnvelope: { ...identity.pinEnvelope, version: 3 },
+  })]), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity, recoveryEnvelope: null,
+  })]), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity, unexpected: 'field',
+  })]), 403);
+  const rewrapped = {
+    ...identity,
+    pinEnvelope: { ...identity.pinEnvelope, salt: Buffer.alloc(16, 1).toString('base64') },
+  };
+  expectStatus(await request(`/${identityPath}`, { uid: 'alice', authAgeSeconds: 301 }), 200);
+  expectStatus(await commit('alice', [write(identityPath, rewrapped)], 'password', 300), 403);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...identity,
+    recoveryEnvelope: { ...identity.recoveryEnvelope, nonce: Buffer.alloc(12, 1).toString('base64') },
+  })], 'password', 300), 403);
+  expectStatus(await commit('alice', [write(identityPath, rewrapped)], 'password', -30), 403);
+  expectStatus(await commit('bob', [write(identityPath, rewrapped)]), 403);
+  expectStatus(await commit('alice', [write(identityPath, rewrapped)], 'password', 298), 200);
+  expectStatus(await commit('alice', [write(identityPath, {
+    ...rewrapped,
+    recoveryEnvelope: { ...identity.recoveryEnvelope, nonce: Buffer.alloc(12, 1).toString('base64') },
+  })]), 200);
   expectStatus(await commit('alice', [write(`profiles_v2/${code}`, {
     ...profile, publicKey: Buffer.alloc(32, 2).toString('base64'),
   })]), 403);
@@ -283,7 +351,7 @@ test('room-key envelopes are created together and visible only to participants',
       uid: 'bob', code: bob, displayName: 'bob', displayNameOriginal: 'bob',
       isDiscoverable: false, publicKey: bobKey,
     }),
-    write('private_v2/bob/data/identity', { publicKey: bobKey }),
+    write('private_v2/bob/data/identity', identityData(bobKey)),
   ]), 200);
   const envelope = {
     version: 1,
@@ -318,11 +386,25 @@ test('only participants can read posts and only their author can change them', a
     encrypted: true,
   };
   const path = 'sessions_v2/room-1/posts/post-1';
-  expectStatus(await commit('alice', [write(path, post)]), 200);
+  const guard = 'sessions_v2/room-1/write_guards/posts';
+  expectStatus(await commit('alice', [write(path, post)]), 403);
+  expectStatus(await commit('alice', [write(guard, { revision: 1 }), write(path, post)]), 200);
+  expectStatus(await commit('alice', [write(path, { ...post, revision: null })]), 403);
+  expectStatus(await commit('charlie', [write(guard, { revision: 2 })]), 403);
+  expectStatus(await commit('alice', [write(guard, { revision: 3 })]), 403);
+  expectStatus(await commit('alice', [{ delete: documentPrefix + guard }]), 403);
+  expectStatus(await commit('alice', [write(guard, { revision: 2 })]), 200);
+  expectStatus(await commit('alice', [write('sessions_v2/room-1/posts/no-atomic-guard', post)]), 403);
+  expectStatus(await commit('bob', [
+    write(guard, { revision: 3 }), write('sessions_v2/room-1/posts/guarded-forgery', post),
+  ]), 403);
   expectStatus(await request(`/${path}`, { uid: 'bob' }), 200);
   expectStatus(await request(`/${path}`, { uid: 'charlie' }), 403);
   expectStatus(await commit('bob', [write(path, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==' })]), 403);
-  expectStatus(await commit('alice', [write(path, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==' })]), 200);
+  expectStatus(await commit('alice', [write(path, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==', revision: 1 })]), 403);
+  expectStatus(await commit('alice', [write(path, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==', contentIv: 'BBBBBBBBBBBBBBBB' })]), 403);
+  expectStatus(await commit('alice', [write(path, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==', contentIv: 'BBBBBBBBBBBBBBBB', revision: 2 })]), 403);
+  expectStatus(await commit('alice', [write(path, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==', contentIv: 'BBBBBBBBBBBBBBBB', revision: 1 })]), 200);
   expectStatus(await commit('bob', [write('sessions_v2/room-1/posts/forged', post)]), 403);
   expectStatus(await commit('bob', [write('sessions_v2/room-1/posts/forged-name', {
     ...post, authorCode: 'LR-JKLM-NPQR',
@@ -333,6 +415,61 @@ test('only participants can read posts and only their author can change them', a
   expectStatus(await commit('alice', [write('sessions_v2/room-1/posts/delta', { ...post, contentDelta: 'plaintext' })]), 403);
   expectStatus(await commit('bob', [{ delete: documentPrefix + path }]), 403);
   expectStatus(await commit('alice', [{ delete: documentPrefix + path }]), 200);
+});
+
+test('only the importer can cancel an unfinished upload and reopen the room', async () => {
+  const alice = 'LR-ABCD-EFGH';
+  const bob = 'LR-JKLM-NPQR';
+  const room = 'sessions_v2/room-cancel';
+  const statePath = `${room}/restore/state`;
+  const postPath = `${room}/posts/existing`;
+  expectStatus(await request(':commit', {
+    admin: true, method: 'POST', body: { writes: [
+      write(room, { requestId: 'request-cancel', participants: [alice, bob] }),
+      write(`${room}/keys/${alice}`, { fixture: true }),
+      write(`${room}/keys/${bob}`, { fixture: true }),
+    ] },
+  }), 200);
+  const post = {
+    authorCode: alice, authorName: 'Alice',
+    content: 'AAAAAAAAAAAAAAAAAAAAAA==', contentIv: 'AAAAAAAAAAAAAAAA',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'), encrypted: true,
+  };
+  const guardPath = `${room}/write_guards/posts`;
+  expectStatus(await commit('alice', [write(guardPath, { revision: 1 }), write(postPath, post)]), 200);
+  const uploading = {
+    status: 'uploading', importerCode: alice, reviewerCode: bob,
+    postCount: 0, metadataCount: 1, reviewVersion: 0, decisionVersion: 0,
+  };
+  expectStatus(await commit('alice', [write(statePath, uploading)]), 403);
+  expectStatus(await adminCommit([write(statePath, uploading)]), 200);
+  expectStatus(await request(`/${postPath}`, { uid: 'alice' }), 200);
+  expectStatus(await request(`/${postPath}`, { uid: 'bob' }), 403);
+  expectStatus(await commit('alice', [write(`${room}/posts/blocked`, post)]), 403);
+  const cancelled = { ...uploading, status: 'cancelled' };
+  expectStatus(await commit('bob', [write(statePath, cancelled)]), 403);
+  expectStatus(await commit('alice', [write(statePath, { ...cancelled, postCount: 9 })]), 403);
+  expectStatus(await commit('alice', [write(statePath, cancelled)]), 200);
+  expectStatus(await request(`/${postPath}`, { uid: 'bob' }), 200);
+  expectStatus(await commit('alice', [write(`${room}/posts/after-cancel`, post)]), 403);
+  expectStatus(await commit('alice', [
+    write(guardPath, { revision: 2 }), write(`${room}/posts/after-cancel`, post),
+  ]), 200);
+  expectStatus(await commit('alice', [write(statePath, uploading)]), 403);
+  const retry = { ...uploading, reviewVersion: 1 };
+  expectStatus(await commit('alice', [write(statePath, retry)]), 403);
+  expectStatus(await adminCommit([write(statePath, retry)]), 200);
+  const verifying = { ...retry, status: 'verifying', reviewVersion: 2 };
+  expectStatus(await commit('alice', [write(statePath, verifying)]), 200);
+  expectStatus(await commit('alice', [write(statePath, { ...verifying, status: 'cancelled' })]), 200);
+  const retryAgain = { ...retry, reviewVersion: 3 };
+  expectStatus(await commit('alice', [write(statePath, retryAgain)]), 403);
+  expectStatus(await adminCommit([write(statePath, retryAgain)]), 200);
+  const nextVerifying = { ...retryAgain, status: 'verifying', reviewVersion: 4 };
+  expectStatus(await commit('alice', [write(statePath, nextVerifying)]), 200);
+  const review = { ...nextVerifying, status: 'review' };
+  expectStatus(await commit('alice', [write(statePath, review)]), 200);
+  expectStatus(await commit('alice', [write(statePath, { ...review, status: 'cancelled' })]), 403);
 });
 
 test('a restore requires the other participant to approve frozen posts', async () => {
@@ -368,7 +505,8 @@ test('a restore requires the other participant to approve frozen posts', async (
     encrypted: true,
   };
   expectStatus(await commit('bob', [write(statePath, state)]), 403);
-  expectStatus(await commit('alice', [write(statePath, state)]), 200);
+  expectStatus(await commit('alice', [write(statePath, state)]), 403);
+  expectStatus(await adminCommit([write(statePath, state)]), 200);
   expectStatus(await commit('alice', [write(stagedPath, post)]), 200);
   const metadata = { cipher: 'AAAAAAAAAAAAAAAAAAAAAA==', iv: 'AAAAAAAAAAAAAAAA' };
   expectStatus(await commit('alice', [write(metadataPath, metadata)]), 200);
@@ -392,31 +530,33 @@ test('a restore requires the other participant to approve frozen posts', async (
   })]), 403);
   expectStatus(await commit('alice', [write(metadataPath, metadata)]), 403);
   expectStatus(await commit('bob', [write(statePath, { ...verifying, status: 'review' })]), 403);
-  const resumedUpload = { ...verifying, status: 'uploading' };
-  expectStatus(await commit('alice', [write(statePath, resumedUpload)]), 200);
+  const resumedUpload = { ...verifying, status: 'uploading', reviewVersion: 2 };
+  expectStatus(await commit('alice', [write(statePath, resumedUpload)]), 403);
+  expectStatus(await adminCommit([write(statePath, resumedUpload)]), 200);
   expectStatus(await commit('alice', [write(statePath, verifying)]), 403);
-  const resumedVerification = { ...resumedUpload, status: 'verifying', reviewVersion: 2 };
+  const resumedVerification = { ...resumedUpload, status: 'verifying', reviewVersion: 3 };
   expectStatus(await commit('alice', [write(statePath, resumedVerification)]), 200);
   const review = { ...resumedVerification, status: 'review' };
   expectStatus(await commit('alice', [write(statePath, review)]), 200);
   expectStatus(await commit('alice', [write(stagedPath, { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==' })]), 403);
   expectStatus(await commit('alice', [write(statePath, {
-    ...review, status: 'approved', decisionVersion: 2,
+    ...review, status: 'approved', decisionVersion: 3,
   })]), 403);
   expectStatus(await commit('charlie', [write(statePath, {
-    ...review, status: 'approved', decisionVersion: 2,
+    ...review, status: 'approved', decisionVersion: 3,
   })]), 403);
   expectStatus(await commit('bob', [write(statePath, { ...review, status: 'rejected' })]), 403);
   expectStatus(await commit('bob', [write(statePath, {
-    ...review, status: 'rejected', decisionVersion: 2,
+    ...review, status: 'rejected', decisionVersion: 3,
   })]), 200);
   expectStatus(await commit('alice', [write(livePath, post)]), 403);
-  const retry = { ...review, status: 'uploading', decisionVersion: 2 };
-  expectStatus(await commit('alice', [write(statePath, retry)]), 200);
+  const retry = { ...review, status: 'uploading', reviewVersion: 4, decisionVersion: 3 };
+  expectStatus(await commit('alice', [write(statePath, retry)]), 403);
+  expectStatus(await adminCommit([write(statePath, retry)]), 200);
   const revisedPost = { ...post, content: 'BBBBBBBBBBBBBBBBBBBBBB==' };
   expectStatus(await commit('alice', [write(stagedPath, revisedPost)]), 200);
   expectStatus(await commit('alice', [write(statePath, review)]), 403);
-  const nextVerification = { ...retry, status: 'verifying', reviewVersion: 3 };
+  const nextVerification = { ...retry, status: 'verifying', reviewVersion: 5 };
   expectStatus(await commit('alice', [write(statePath, nextVerification)]), 200);
   const nextReview = { ...nextVerification, status: 'review' };
   expectStatus(await commit('alice', [write(statePath, nextReview)]), 200);
@@ -427,7 +567,7 @@ test('a restore requires the other participant to approve frozen posts', async (
   expectStatus(await commit('bob', [write(statePath, {
     ...nextReview, status: 'rejected', decisionVersion: 2,
   })]), 403);
-  const approved = { ...nextReview, status: 'approved', decisionVersion: 3 };
+  const approved = { ...nextReview, status: 'approved', decisionVersion: 5 };
   expectStatus(await commit('bob', [write(statePath, approved)]), 200);
   expectStatus(await commit('alice', [write(livePath, post)]), 403);
   expectStatus(await commit('alice', [write(livePath, revisedPost)]), 200);
@@ -448,7 +588,9 @@ test('a restore requires the other participant to approve frozen posts', async (
   }), 200);
   expectStatus(await request(`/${livePath}`, { uid: 'bob' }), 200);
   expectStatus(await request(`/${liveMetadataPath}`, { uid: 'bob' }), 200);
-  expectStatus(await commit('bob', [write(livePath, { ...post, content: 'CCCCCCCCCCCCCCCCCCCCCC==' })]), 200);
+  expectStatus(await commit('bob', [write(livePath, {
+    ...post, content: 'CCCCCCCCCCCCCCCCCCCCCC==', contentIv: 'CCCCCCCCCCCCCCCC', revision: 1,
+  })]), 200);
   expectStatus(await commit('bob', [{ delete: documentPrefix + livePath }]), 200);
   expectStatus(await commit('alice', [write(livePath, post)]), 403);
 });
@@ -478,7 +620,8 @@ test('a full upload batch fits the staged rules access limits', async () => {
     status: 'uploading', importerCode: alice, reviewerCode: bob,
     postCount: 400, metadataCount: 1, reviewVersion: 0, decisionVersion: 0,
   };
-  expectStatus(await commit('alice', [write(statePath, state)]), 200);
+  expectStatus(await commit('alice', [write(statePath, state)]), 403);
+  expectStatus(await adminCommit([write(statePath, state)]), 200);
   const post = {
     authorCode: bob, authorName: 'Writer', encrypted: true,
     content: 'AAAAAAAAAAAAAAAAAAAAAA==', contentIv: 'AAAAAAAAAAAAAAAA',

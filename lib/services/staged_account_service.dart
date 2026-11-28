@@ -26,7 +26,8 @@ class StagedNameUnavailable implements Exception {
   const StagedNameUnavailable();
 
   @override
-  String toString() => 'That name is already taken. Choose another to finish setup.';
+  String toString() =>
+      'That name is already taken. Choose another to finish setup.';
 }
 
 class StagedAccountSetupFailure implements Exception {
@@ -70,6 +71,18 @@ class StagedAccountService {
     return user;
   }
 
+  void _requireSameUser(String uid) {
+    if (_requireUser().uid != uid) {
+      throw StateError('The signed-in account changed. Sign in again.');
+    }
+  }
+
+  void _validateCredentials(String email, String password) {
+    if (email.trim().isEmpty || password.isEmpty) {
+      throw ArgumentError('Enter your email and password.');
+    }
+  }
+
   String _validateName(String name) {
     final trimmed = name.trim();
     if (!RegExp(r'^[a-zA-Z0-9_-]{2,24}$').hasMatch(trimmed)) {
@@ -86,6 +99,7 @@ class StagedAccountService {
   }) async {
     _requireSignedOut();
     final validName = _validateName(name);
+    _validateCredentials(email, password);
     await _auth.createUserWithEmailAndPassword(
       email: email.trim(),
       password: password,
@@ -102,6 +116,7 @@ class StagedAccountService {
     required String password,
   }) async {
     _requireSignedOut();
+    _validateCredentials(email, password);
     await _auth.signInWithEmailAndPassword(
       email: email.trim(),
       password: password,
@@ -116,6 +131,7 @@ class StagedAccountService {
         .collection('accounts_v2')
         .doc(user.uid)
         .get(server);
+    _requireSameUser(user.uid);
     if (!account.exists) throw const StagedAccountSetupRequired();
     final code = account.data()?['code'];
     if (code is! String || code.isEmpty || code.contains('/')) {
@@ -125,6 +141,7 @@ class StagedAccountService {
         .collection('profiles_v2')
         .doc(code)
         .get(server);
+    _requireSameUser(user.uid);
     return _readProfile(user.uid, code, profile.data());
   }
 
@@ -138,39 +155,78 @@ class StagedAccountService {
     for (var attempt = 0; attempt < 10; attempt++) {
       final code = generateUserCode();
       final profileRef = _firestore.collection('profiles_v2').doc(code);
-      final result = await _firestore.runTransaction<StagedAccount?>((
-        transaction,
-      ) async {
-        final account = await transaction.get(accountRef);
-        if (account.exists) {
-          final existingCode = account.data()?['code'];
-          if (existingCode is! String ||
-              existingCode.isEmpty ||
-              existingCode.contains('/')) {
-            throw StateError('Account has an invalid code.');
-          }
-          final existingProfile = await transaction.get(
-            _firestore.collection('profiles_v2').doc(existingCode),
-          );
-          return _readProfile(user.uid, existingCode, existingProfile.data());
-        }
-        final nameEntry = await transaction.get(nameRef);
-        if (nameEntry.exists) throw const StagedNameUnavailable();
-        final profile = await transaction.get(profileRef);
-        if (profile.exists) return null;
+      // Return validation errors from the callback; FlutterFire on Android can
+      // double-complete transaction futures when a callback throws.
+      final result = await _firestore
+          .runTransaction<({StagedAccount? account, Object? error})>((
+            transaction,
+          ) async {
+            final account = await transaction.get(accountRef);
+            if (account.exists) {
+              final existingCode = account.data()?['code'];
+              if (existingCode is! String ||
+                  existingCode.isEmpty ||
+                  existingCode.contains('/')) {
+                return (
+                  account: null,
+                  error: StateError('Account has an invalid code.'),
+                );
+              }
+              final existingProfile = await transaction.get(
+                _firestore.collection('profiles_v2').doc(existingCode),
+              );
+              try {
+                return (
+                  account: _readProfile(
+                    user.uid,
+                    existingCode,
+                    existingProfile.data(),
+                  ),
+                  error: null,
+                );
+              } on StateError catch (error) {
+                return (account: null, error: error);
+              }
+            }
+            final nameEntry = await transaction.get(nameRef);
+            if (nameEntry.exists) {
+              return (account: null, error: const StagedNameUnavailable());
+            }
+            final profile = await transaction.get(profileRef);
+            if (profile.exists) return (account: null, error: null);
+            final current = _auth.currentUser;
+            if (current == null ||
+                current.isAnonymous ||
+                current.uid != user.uid) {
+              return (
+                account: null,
+                error: StateError(
+                  'The signed-in account changed. Sign in again.',
+                ),
+              );
+            }
 
-        transaction.set(accountRef, {'code': code});
-        transaction.set(profileRef, {
-          'uid': user.uid,
-          'code': code,
-          'displayName': lowerName,
-          'displayNameOriginal': validName,
-          'isDiscoverable': true,
-        });
-        transaction.set(nameRef, {'code': code});
-        return StagedAccount(uid: user.uid, code: code, name: validName);
-      });
-      if (result != null) return result;
+            transaction.set(accountRef, {'code': code});
+            transaction.set(profileRef, {
+              'uid': user.uid,
+              'code': code,
+              'displayName': lowerName,
+              'displayNameOriginal': validName,
+              'isDiscoverable': true,
+            });
+            transaction.set(nameRef, {'code': code});
+            return (
+              account: StagedAccount(
+                uid: user.uid,
+                code: code,
+                name: validName,
+              ),
+              error: null,
+            );
+          });
+      _requireSameUser(user.uid);
+      if (result.error != null) throw result.error!;
+      if (result.account != null) return result.account!;
     }
     throw StateError('Could not generate a unique account code.');
   }

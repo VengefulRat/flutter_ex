@@ -1,6 +1,7 @@
 // The Firebase SDK types are faked here; rule enforcement is tested separately.
 // ignore_for_file: subtype_of_sealed_class
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -15,6 +16,8 @@ import 'package:lore/services/staged_device_unlock.dart';
 import 'package:lore/services/staged_identity_service.dart';
 import 'package:lore/services/staged_room_key_service.dart';
 import 'package:lore/screens/staged_account_demo.dart';
+import 'package:lore/screens/login_screen.dart';
+import 'package:lore/screens/staged_room_invites_demo.dart';
 
 class _App extends Fake implements FirebaseApp {
   _App(String projectId)
@@ -65,6 +68,7 @@ class _SecureStorage extends Fake implements FlutterSecureStorage {
   final values = <String, String>{};
   bool failDelete = false;
   bool failWrite = false;
+  void Function()? afterWrite;
 
   @override
   Future<void> write({
@@ -83,6 +87,7 @@ class _SecureStorage extends Fake implements FlutterSecureStorage {
     } else {
       values[key] = value;
     }
+    afterWrite?.call();
   }
 
   @override
@@ -118,11 +123,15 @@ class _Auth extends Fake implements FirebaseAuth {
   final FirebaseApp app;
 
   final accounts = <String, (String, _User)>{};
+  final _authChanges = StreamController<User?>.broadcast(sync: true);
   User? _user;
   String? resetEmail;
 
   @override
   User? get currentUser => _user;
+
+  @override
+  Stream<User?> authStateChanges() => _authChanges.stream;
 
   @override
   Future<UserCredential> createUserWithEmailAndPassword({
@@ -132,6 +141,7 @@ class _Auth extends Fake implements FirebaseAuth {
     final user = _User('uid-${accounts.length}', email, password);
     accounts[email] = (password, user);
     _user = user;
+    _authChanges.add(user);
     return _Credential();
   }
 
@@ -145,11 +155,15 @@ class _Auth extends Fake implements FirebaseAuth {
       throw FirebaseAuthException(code: 'invalid-credential');
     }
     _user = account.$2;
+    _authChanges.add(_user);
     return _Credential();
   }
 
   @override
-  Future<void> signOut() async => _user = null;
+  Future<void> signOut() async {
+    _user = null;
+    _authChanges.add(null);
+  }
 
   @override
   Future<void> sendPasswordResetEmail({
@@ -198,6 +212,7 @@ class _Document extends Fake
   Future<DocumentSnapshot<Map<String, dynamic>>> get([
     GetOptions? options,
   ]) async {
+    store.beforeRead?.call(path);
     if (store.requireReauthentication) {
       throw FirebaseException(
         plugin: 'cloud_firestore',
@@ -218,6 +233,92 @@ class _Collection extends Fake
   @override
   DocumentReference<Map<String, dynamic>> doc([String? path]) =>
       _Document(store, '${this.path}/$path');
+
+  @override
+  Query<Map<String, dynamic>> where(
+    Object field, {
+    Object? isEqualTo,
+    Object? isNotEqualTo,
+    Object? isLessThan,
+    Object? isLessThanOrEqualTo,
+    Object? isGreaterThan,
+    Object? isGreaterThanOrEqualTo,
+    Object? arrayContains,
+    Iterable<Object?>? arrayContainsAny,
+    Iterable<Object?>? whereIn,
+    Iterable<Object?>? whereNotIn,
+    bool? isNull,
+  }) {
+    if (field is! String ||
+        isNotEqualTo != null ||
+        isLessThan != null ||
+        isLessThanOrEqualTo != null ||
+        isGreaterThan != null ||
+        isGreaterThanOrEqualTo != null ||
+        arrayContainsAny != null ||
+        whereIn != null ||
+        whereNotIn != null ||
+        isNull != null ||
+        (isEqualTo == null) == (arrayContains == null)) {
+      throw UnsupportedError('Unsupported test query.');
+    }
+    return _Query(store, path, field, isEqualTo, arrayContains);
+  }
+}
+
+class _Query extends Fake implements Query<Map<String, dynamic>> {
+  _Query(this.store, this.path, this.field, this.equal, this.contains);
+  final _Firestore store;
+  final String path;
+  final String field;
+  final Object? equal;
+  final Object? contains;
+
+  @override
+  Future<QuerySnapshot<Map<String, dynamic>>> get([GetOptions? options]) async {
+    if (store.failNextQuery) {
+      store.failNextQuery = false;
+      throw FirebaseException(
+        plugin: 'cloud_firestore',
+        code: 'unavailable',
+        message: 'Room data is unavailable.',
+      );
+    }
+    final prefix = '$path/';
+    return _QuerySnapshot([
+      for (final entry in store.documents.entries)
+        if (entry.key.startsWith(prefix) &&
+            !entry.key.substring(prefix.length).contains('/') &&
+            (equal != null
+                ? entry.value[field] == equal
+                : entry.value[field] is List &&
+                      (entry.value[field] as List).contains(contains)))
+          _QueryDocument(entry.key.substring(prefix.length), entry.value),
+    ]);
+  }
+}
+
+class _QueryDocument extends Fake
+    implements QueryDocumentSnapshot<Map<String, dynamic>> {
+  _QueryDocument(this.id, this.value);
+
+  @override
+  final String id;
+  final Map<String, dynamic> value;
+
+  @override
+  Map<String, dynamic> data() => value;
+}
+
+class _QuerySnapshot extends Fake
+    implements QuerySnapshot<Map<String, dynamic>> {
+  _QuerySnapshot(this.docs);
+
+  @override
+  final List<QueryDocumentSnapshot<Map<String, dynamic>>> docs;
+
+  @override
+  SnapshotMetadata get metadata => _Metadata();
 }
 
 class _Transaction extends Fake implements Transaction {
@@ -229,7 +330,11 @@ class _Transaction extends Fake implements Transaction {
   @override
   Future<DocumentSnapshot<T>> get<T extends Object?>(
     DocumentReference<T> documentReference,
-  ) async => _Snapshot(store.documents[documentReference.path] as T?);
+  ) async {
+    store.beforeTransactionRead?.call(documentReference.path);
+    store.beforeRead?.call(documentReference.path);
+    return _Snapshot(store.documents[documentReference.path] as T?);
+  }
 
   @override
   Transaction set<T>(
@@ -258,7 +363,11 @@ class _Firestore extends Fake implements FirebaseFirestore {
 
   final documents = <String, Map<String, dynamic>>{};
   bool failNextTransaction = false;
+  bool failNextQuery = false;
   bool requireReauthentication = false;
+  bool rejectTransactionCallbackErrors = false;
+  void Function(String)? beforeRead;
+  void Function(String)? beforeTransactionRead;
 
   @override
   CollectionReference<Map<String, dynamic>> collection(String path) =>
@@ -275,7 +384,15 @@ class _Firestore extends Fake implements FirebaseFirestore {
       throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable');
     }
     final transaction = _Transaction(this);
-    final result = await transactionHandler(transaction);
+    final T result;
+    try {
+      result = await transactionHandler(transaction);
+    } on StateError {
+      if (rejectTransactionCallbackErrors) {
+        throw StateError('Transaction callback threw.');
+      }
+      rethrow;
+    }
     documents.addAll(transaction.writes);
     for (final entry in transaction.updates.entries) {
       documents[entry.key]!.addAll(entry.value);
@@ -377,6 +494,51 @@ void main() {
     expect(firestore.documents, isEmpty);
   });
 
+  test('rejects empty credentials before calling Firebase', () async {
+    await expectLater(
+      service.register(email: ' ', password: 'password', name: 'Writer'),
+      throwsArgumentError,
+    );
+    await expectLater(
+      service.signIn(email: 'writer@example.invalid', password: ''),
+      throwsArgumentError,
+    );
+    expect(auth.accounts, isEmpty);
+    expect(auth.currentUser, isNull);
+  });
+
+  test('rejects an account change during profile lookup', () async {
+    final account = await service.register(
+      email: 'writer@example.invalid',
+      password: 'password',
+      name: 'Writer',
+    );
+    firestore.beforeRead = (path) {
+      if (path == 'profiles_v2/${account.code}') {
+        auth._user = null;
+      }
+    };
+    await expectLater(service.currentAccount(), throwsStateError);
+  });
+
+  test(
+    'does not finish registration after the signed-in user changes',
+    () async {
+      await auth.createUserWithEmailAndPassword(
+        email: 'writer@example.invalid',
+        password: 'password',
+      );
+      firestore.beforeRead = (path) {
+        if (path == 'names_v2/writer') auth._user = null;
+      };
+      await expectLater(
+        service.completeRegistration('Writer'),
+        throwsStateError,
+      );
+      expect(firestore.documents, isEmpty);
+    },
+  );
+
   test('reports failed profile setup and allows a retry', () async {
     firestore.failNextTransaction = true;
     await expectLater(
@@ -419,6 +581,7 @@ void main() {
         password: 'password',
         name: 'Alice',
       );
+
       final identities = StagedIdentityService(
         auth: auth,
         firestore: firestore,
@@ -504,6 +667,97 @@ void main() {
         password: 'new-password',
       );
       await identities.unlock(pin: '111111', password: 'new-password');
+    },
+  );
+
+  test(
+    'identity transaction conflicts surface without overwriting keys',
+    () async {
+      final account = await service.register(
+        email: 'alice@example.invalid',
+        password: 'password',
+        name: 'Alice',
+      );
+      final identities = StagedIdentityService(
+        auth: auth,
+        firestore: firestore,
+      );
+      final recoveryKey = await identities.initialize(
+        pin: '123456',
+        password: 'password',
+      );
+      final identity = await identities.unlock(
+        pin: '123456',
+        password: 'password',
+      );
+      final path = 'private_v2/${account.uid}/data/identity';
+      final original = Map<String, dynamic>.from(firestore.documents[path]!);
+      firestore.rejectTransactionCallbackErrors = true;
+
+      await expectLater(
+        identities.initialize(pin: '123456', password: 'password'),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            'Identity keys already exist or the account changed.',
+          ),
+        ),
+      );
+      expect(firestore.documents[path], original);
+
+      final operations = <(Future<void> Function(), String)>[
+        (
+          () async => identities.recover(
+            recoveryKey: recoveryKey,
+            newPin: '654321',
+            password: 'password',
+          ),
+          'Identity keys changed during recovery. Try again.',
+        ),
+        (
+          () => identities.rewrapWithIdentity(
+            identity: identity,
+            pin: '654321',
+            password: 'password',
+          ),
+          'Identity keys changed. Try again.',
+        ),
+        (
+          () async => identities.replaceRecoveryKey(
+            pin: '123456',
+            password: 'password',
+          ),
+          'Identity keys changed. Try again.',
+        ),
+      ];
+      for (final (operation, message) in operations) {
+        final changed = {
+          ...original,
+          'pinEnvelope': {
+            ...Map<String, dynamic>.from(original['pinEnvelope'] as Map),
+            'version': 42,
+          },
+        };
+        firestore.beforeTransactionRead = (readPath) {
+          if (readPath == path) {
+            firestore.documents[path] = changed;
+            firestore.beforeTransactionRead = null;
+          }
+        };
+        await expectLater(
+          operation(),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              message,
+            ),
+          ),
+        );
+        expect(firestore.documents[path], changed);
+        firestore.documents[path] = Map<String, dynamic>.from(original);
+      }
     },
   );
 
@@ -715,7 +969,7 @@ void main() {
     expect(firestore.documents['accounts_v2/${account.uid}'], isNotNull);
   });
 
-  testWidgets('demo confirms recovery and supports device PIN unlock', (
+  testWidgets('app sign-in entry supports setup and device PIN unlock', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1200, 1600);
@@ -737,7 +991,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: StagedAccountDemo(
+        home: LoginScreen.migration(
           auth: auth,
           firestore: firestore,
           storage: storage,
@@ -802,10 +1056,29 @@ void main() {
       find.widgetWithText(TextField, 'Account password'),
       'password',
     );
+    final code =
+        firestore.documents['accounts_v2/${auth.currentUser!.uid}']!['code']
+            as String;
+    final partner = code == 'LR-ABCD-EFGH' ? 'LR-JKLM-NPQR' : 'LR-ABCD-EFGH';
+    firestore.documents['sessions_v2/room123'] = {
+      'requestId': 'request123',
+      'participants': [code, partner],
+    };
+    firestore.documents['sessions_v2/other-room'] = {
+      'requestId': 'other-request',
+      'participants': ['LR-STUV-WXYZ', 'LR-JKLM-NPQR'],
+    };
+    firestore.failNextQuery = true;
     await tester.tap(find.byType(CheckboxListTile));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Unlock with password and PIN'));
     await waitForText('Demo account unlocked: Alice');
+    expect(find.byType(StagedRoomInvitesDemo), findsOneWidget);
+    await waitForText('Room data is unavailable.');
+    expect(find.text('No rooms loaded.'), findsNothing);
+    await tester.tap(find.text('Refresh invitations and rooms'));
+    await waitForText('Room: room123');
+    expect(find.text('Room: other-room'), findsNothing);
     await tester.tap(find.text('Lock'));
     await tester.pumpAndSettle();
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '000000');
@@ -878,11 +1151,124 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Unlock with password and PIN'));
     await waitForText('Demo account unlocked: Alice');
+    await waitForText('Room: room123');
     await tester.tap(find.text('Sign out'));
     await tester.pumpAndSettle();
     expect(auth.currentUser, isNull);
     expect(storage.values, isEmpty);
     expect(find.text('Sign in'), findsWidgets);
+  });
+
+  testWidgets('demo home hides account data after an external sign-out', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    late final StagedAccount account;
+    await tester.runAsync(() async {
+      account = await service.register(
+        email: 'alice@example.invalid',
+        password: 'password',
+        name: 'Alice',
+      );
+      await StagedIdentityService(
+        auth: auth,
+        firestore: firestore,
+      ).initialize(pin: '123456', password: 'password');
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedAccountDemo(
+          auth: auth,
+          firestore: firestore,
+          storage: _SecureStorage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'PIN'), '123456');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Account password'),
+      'password',
+    );
+    await tester.tap(find.text('Unlock with password and PIN'));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 200; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+        if (find.text('Demo account unlocked: Alice').evaluate().isNotEmpty) {
+          return;
+        }
+      }
+    });
+    expect(find.text('Demo account unlocked: Alice'), findsOneWidget);
+    expect(find.text('Your account code: ${account.code}'), findsOneWidget);
+    await auth.signOut();
+    await tester.pumpAndSettle();
+    expect(find.text('Demo account unlocked: Alice'), findsNothing);
+    expect(find.text('Your account code: ${account.code}'), findsNothing);
+    expect(
+      find.text('The signed-in account changed. Return and sign in again.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Return to account'));
+    await tester.pumpAndSettle();
+    expect(find.text('Create an account'), findsOneWidget);
+  });
+
+  testWidgets('account change during device setup does not open home', (
+    tester,
+  ) async {
+    final storage = _SecureStorage();
+    await tester.runAsync(() async {
+      await service.register(
+        email: 'alice@example.invalid',
+        password: 'password',
+        name: 'Alice',
+      );
+      await StagedIdentityService(
+        auth: auth,
+        firestore: firestore,
+      ).initialize(pin: '123456', password: 'password');
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedAccountDemo(
+          auth: auth,
+          firestore: firestore,
+          storage: storage,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'PIN'), '123456');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Account password'),
+      'password',
+    );
+    await tester.tap(find.byType(CheckboxListTile));
+    await tester.pumpAndSettle();
+    storage.afterWrite = () => auth._user = null;
+    await tester.tap(find.text('Unlock with password and PIN'));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 200; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+        if (find
+            .text('The signed-in account changed. Sign in again.')
+            .evaluate()
+            .isNotEmpty) {
+          return;
+        }
+      }
+    });
+    expect(
+      find.text('The signed-in account changed. Sign in again.'),
+      findsOneWidget,
+    );
+    expect(find.byType(StagedRoomInvitesDemo), findsNothing);
   });
 
   testWidgets('demo lets an account finish setup after a taken name', (

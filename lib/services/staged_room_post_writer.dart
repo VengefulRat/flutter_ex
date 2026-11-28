@@ -9,6 +9,22 @@ import 'room_story_cipher.dart';
 import 'staged_account_service.dart';
 import 'staged_room_key_service.dart';
 
+class StagedPostVersion {
+  const StagedPostVersion({
+    required this.revision,
+    required this.createdAt,
+    required this.contentIv,
+  });
+
+  final int revision;
+  final Timestamp createdAt;
+  final String contentIv;
+}
+
+class StagedPostConflictException implements Exception {
+  const StagedPostConflictException();
+}
+
 /// Encrypted room writes for the isolated migration project.
 class StagedRoomPostWriter implements RoomPostWriter {
   StagedRoomPostWriter({
@@ -95,7 +111,7 @@ class StagedRoomPostWriter implements RoomPostWriter {
         .doc(sessionId)
         .collection('posts')
         .doc();
-    await post.set({
+    final data = {
       'authorCode': _account.code,
       'authorName': _account.name,
       'characterName': characterName,
@@ -113,7 +129,35 @@ class StagedRoomPostWriter implements RoomPostWriter {
       'chapter': chapter ?? 'Chapter 1',
       'createdAt': FieldValue.serverTimestamp(),
       'edited': false,
+      'revision': 0,
+    };
+    final state = post.parent.parent!.collection('restore').doc('state');
+    final guard = post.parent.parent!.collection('write_guards').doc('posts');
+    final error = await _firestore.runTransaction<StateError?>((
+      transaction,
+    ) async {
+      final restore = await transaction.get(state);
+      final guardSnapshot = await transaction.get(guard);
+      if (restore.exists &&
+          ![
+            'completed',
+            'rejected',
+            'cancelled',
+          ].contains(restore.data()?['status'])) {
+        return StateError('The room is locked for a story restore.');
+      }
+      final revision = guardSnapshot.data()?['revision'];
+      if (guardSnapshot.exists &&
+          (revision is! int || revision < 1 || revision >= 9007199254740991)) {
+        return StateError('The room write guard is invalid.');
+      }
+      transaction.set(guard, {
+        'revision': guardSnapshot.exists ? (revision as int) + 1 : 1,
+      });
+      transaction.set(post, data);
+      return null;
     });
+    if (error != null) throw error;
     _requireUser();
     return post.id;
   }
@@ -125,7 +169,19 @@ class StagedRoomPostWriter implements RoomPostWriter {
     String? contentRuns,
     required String newContent,
     Color? textColor,
+  }) => throw UnsupportedError('A post version is required for demo edits.');
+
+  Future<void> editPostIfUnchanged({
+    required String sessionId,
+    required String postId,
+    required StagedPostVersion version,
+    String? contentRuns,
+    required String newContent,
+    Color? textColor,
   }) async {
+    if (version.revision >= 9007199254740991) {
+      throw StateError('The post edit revision is exhausted.');
+    }
     final post = _post(sessionId, postId);
     final key = await _key(sessionId, create: false);
     final encrypted = await _cipher.encrypt(newContent, key);
@@ -133,17 +189,43 @@ class StagedRoomPostWriter implements RoomPostWriter {
         ? null
         : await _cipher.encrypt(contentRuns, key);
     _requireUser();
-    await post.update({
-      'content': encrypted['cipher']!,
-      'contentIv': encrypted['iv']!,
-      'textColor': textColor?.toARGB32(),
-      'edited': true,
-      'editedAt': FieldValue.serverTimestamp(),
-      if (contentRuns != null) ...{
-        'contentRuns': runs?['cipher'],
-        'contentRunsIv': runs?['iv'],
-      },
-    });
+    bool matches(Map<String, dynamic>? data) =>
+        data != null &&
+        (data['revision'] ?? 0) == version.revision &&
+        data['createdAt'] == version.createdAt &&
+        data['contentIv'] == version.contentIv;
+
+    final bool conflict;
+    try {
+      conflict = await _firestore.runTransaction<bool>((transaction) async {
+        final snapshot = await transaction.get(post);
+        if (!matches(snapshot.data())) return true;
+        transaction.update(post, {
+          'content': encrypted['cipher']!,
+          'contentIv': encrypted['iv']!,
+          'textColor': textColor?.toARGB32(),
+          'edited': true,
+          'editedAt': FieldValue.serverTimestamp(),
+          'revision': version.revision + 1,
+          if (contentRuns != null) ...{
+            'contentRuns': runs?['cipher'],
+            'contentRunsIv': runs?['iv'],
+          },
+        });
+        return false;
+      });
+    } on FirebaseException catch (error) {
+      if (error.code != 'permission-denied' && error.code != 'aborted') rethrow;
+      _requireUser();
+      final current = await post.get(const GetOptions(source: Source.server));
+      if (current.metadata.isFromCache || current.metadata.hasPendingWrites) {
+        throw StateError('The post version is still syncing.');
+      }
+      _requireUser();
+      if (!matches(current.data())) throw const StagedPostConflictException();
+      rethrow;
+    }
+    if (conflict) throw const StagedPostConflictException();
     _requireUser();
   }
 

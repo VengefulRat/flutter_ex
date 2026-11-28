@@ -5,7 +5,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-import 'screens/staged_account_demo.dart';
+import 'screens/login_screen.dart';
 import 'theme.dart';
 
 Future<void> main() async {
@@ -130,7 +130,7 @@ class _MigrationDemoHomeState extends State<MigrationDemoHome> {
       if (services == null) {
         return const Scaffold(body: Center(child: CircularProgressIndicator()));
       }
-      return StagedAccountDemo(
+      return LoginScreen.migration(
         auth: services.auth,
         firestore: services.firestore,
         functions: services.functions,

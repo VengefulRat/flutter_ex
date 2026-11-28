@@ -18,9 +18,12 @@ import 'package:lore/services/staged_restore_service.dart';
 import 'package:lore/services/staged_room_invites.dart';
 import 'package:lore/services/staged_room_post_writer.dart';
 import 'package:lore/screens/staged_account_demo.dart';
+import 'package:lore/screens/login_screen.dart';
+import 'package:lore/screens/staged_published_story_demo.dart';
 import 'package:lore/screens/staged_room_invites_demo.dart';
 import 'package:lore/screens/staged_story_import_demo.dart';
 import 'package:lore/screens/staged_story_review_demo.dart';
+import 'package:lore/widgets/super_editor_box.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -54,10 +57,75 @@ void main() {
     await app.delete();
   });
 
+  testWidgets('identity setup conflict preserves Android recovery', (
+    tester,
+  ) async {
+    final name = 'Identity${DateTime.now().microsecondsSinceEpoch}';
+    final accounts = StagedAccountService(auth: auth, firestore: firestore);
+    final identities = StagedIdentityService(auth: auth, firestore: firestore);
+    await accounts.register(
+      email: '$name@example.invalid',
+      password: 'emulator-password',
+      name: name,
+    );
+    final initialAuthTime =
+        (await auth.currentUser!.getIdTokenResult()).authTime;
+    expect(initialAuthTime, isNotNull);
+    await Future<void>.delayed(const Duration(seconds: 2));
+    final recoveryKey = await identities.initialize(
+      pin: '123456',
+      password: 'emulator-password',
+    );
+    final setupAuthTime = (await auth.currentUser!.getIdTokenResult()).authTime;
+    expect(setupAuthTime, isNotNull);
+    expect(setupAuthTime!.isAfter(initialAuthTime!), isTrue);
+    await expectLater(
+      identities.initialize(pin: '123456', password: 'emulator-password'),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Identity keys already exist or the account changed.',
+        ),
+      ),
+    );
+    final recovered = await identities.recover(
+      recoveryKey: recoveryKey,
+      newPin: '654321',
+      password: 'emulator-password',
+    );
+    final unlocked = await identities.unlock(
+      pin: '654321',
+      password: 'emulator-password',
+    );
+    expect(
+      (await recovered.extractPublicKey()).bytes,
+      (await unlocked.extractPublicKey()).bytes,
+    );
+    await identities.rewrapWithIdentity(
+      identity: unlocked,
+      pin: '111111',
+      password: 'emulator-password',
+    );
+    final replacement = await identities.replaceRecoveryKey(
+      pin: '111111',
+      password: 'emulator-password',
+    );
+    final recoveredAgain = await identities.recover(
+      recoveryKey: replacement,
+      newPin: '222222',
+      password: 'emulator-password',
+    );
+    expect(
+      (await recoveredAgain.extractPublicKey()).bytes,
+      (await unlocked.extractPublicKey()).bytes,
+    );
+  });
+
   testWidgets('two accounts restore an approved story through the emulators', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 3600);
+    tester.view.physicalSize = const Size(900, 1800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -177,6 +245,7 @@ void main() {
         home: StagedRoomInvitesDemo(
           auth: auth,
           firestore: firestore,
+          functions: functions,
           account: bob,
         ),
       ),
@@ -191,6 +260,34 @@ void main() {
     expect(rooms.single.participants.toSet(), {alice.code, bob.code});
     final roomId = rooms.single.id;
     final room = firestore.collection('sessions_v2').doc(roomId);
+    await waitFor('Open demo room');
+    await tester.ensureVisible(find.text('Open demo room'));
+    await tester.tap(find.text('Open demo room'));
+    await waitFor('Open room');
+    await tester.enterText(find.widgetWithText(TextField, 'PIN'), '654321');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Account password'),
+      'emulator-password',
+    );
+    await tester.tap(find.text('Open room'));
+    await waitFor('Posts: 0');
+    expect(find.text('This room has no posts yet.'), findsOneWidget);
+    final freshEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    freshEditor.setText('First new room post');
+    await tester.pump();
+    await tester.pump();
+    await tester.ensureVisible(find.text('Send post'));
+    await tester.tap(find.text('Send post'));
+    await waitFor('Post sent.');
+    await waitFor('Posts: 1');
+    final freshDocs = await room.collection('posts').get();
+    final freshDemoPost = freshDocs.docs.single;
+    expect(freshDemoPost.data()['encrypted'], isTrue);
+    expect(freshDemoPost.data()['content'], isNot('First new room post'));
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await auth.signOut();
     await waitFor('The signed-in account changed. Return and sign in again.');
     expect(find.textContaining('Your account code:'), findsNothing);
@@ -200,6 +297,146 @@ void main() {
       password: 'emulator-password',
     );
     expect((await aliceInvites.rooms()).single.id, roomId);
+    final otherParticipantPosts = await restore.loadRoomPosts(
+      sessionId: roomId,
+      identity: aliceKey,
+    );
+    expect(otherParticipantPosts.single['content'], 'First new room post');
+    await expectLater(
+      restore.stage(
+        sessionId: roomId,
+        reviewerCode: bob.code,
+        identity: aliceKey,
+        backup: RpStoryBackup(
+          sessionId: 'old-empty-room',
+          exportedAt: DateTime.utc(2026),
+          session: {},
+          posts: [],
+        ),
+        authorCodes: {},
+      ),
+      throwsA(
+        isA<FirebaseFunctionsException>().having(
+          (error) => error.message,
+          'message',
+          'The room already has posts. Use an empty room.',
+        ),
+      ),
+    );
+    expect(
+      (await room.collection('restore').doc('state').get()).exists,
+      isFalse,
+    );
+    expect(
+      (await restore.loadRoomPosts(
+        sessionId: roomId,
+        identity: aliceKey,
+      )).single['content'],
+      'First new room post',
+    );
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-bob@example.invalid',
+      password: 'emulator-password',
+    );
+    await StagedRoomPostWriter(
+      auth: auth,
+      firestore: firestore,
+      account: bob,
+      identity: bobKey,
+    ).deletePost(sessionId: roomId, postId: freshDemoPost.id);
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-alice@example.invalid',
+      password: 'emulator-password',
+    );
+    final raceWriter = StagedRoomPostWriter(
+      auth: auth,
+      firestore: firestore,
+      account: alice,
+      identity: aliceKey,
+    );
+    String? racePostId;
+    Object? postError;
+    Object? restoreError;
+    var restoreSucceeded = false;
+    await Future.wait([
+      () async {
+        try {
+          racePostId = await raceWriter.addPost(
+            sessionId: roomId,
+            content: 'Concurrent post',
+          );
+        } on StateError catch (error) {
+          postError = error;
+        } on FirebaseException catch (error) {
+          postError = error;
+        }
+      }(),
+      () async {
+        try {
+          await restore.stage(
+            sessionId: roomId,
+            reviewerCode: bob.code,
+            identity: aliceKey,
+            backup: RpStoryBackup(
+              sessionId: 'old-empty-room',
+              exportedAt: DateTime.utc(2026),
+              session: {},
+              posts: [],
+            ),
+            authorCodes: {},
+          );
+          restoreSucceeded = true;
+        } on StateError catch (error) {
+          restoreError = error;
+        } on FirebaseException catch (error) {
+          restoreError = error;
+        }
+      }(),
+    ]);
+    expect(racePostId != null, isNot(restoreSucceeded));
+    String resumeMessage;
+    if (racePostId != null) {
+      expect(postError, isNull);
+      expect(
+        restoreError,
+        isA<FirebaseFunctionsException>().having(
+          (error) => error.message,
+          'message',
+          'The room already has posts. Use an empty room.',
+        ),
+      );
+      expect(
+        (await restore.loadRoomPosts(
+          sessionId: roomId,
+          identity: aliceKey,
+        )).single['content'],
+        'Concurrent post',
+      );
+      await raceWriter.deletePost(sessionId: roomId, postId: racePostId!);
+      resumeMessage = 'No restore has been started.';
+    } else {
+      expect(restoreError, isNull);
+      expect(postError, isNotNull);
+      await auth.signOut();
+      await accounts.signIn(
+        email: 'android-bob@example.invalid',
+        password: 'emulator-password',
+      );
+      final review = await restore.loadReview(
+        sessionId: roomId,
+        identity: bobKey,
+      );
+      await restore.decide(review, approve: false);
+      expect((await room.collection('posts').get()).docs, isEmpty);
+      await auth.signOut();
+      await accounts.signIn(
+        email: 'android-alice@example.invalid',
+        password: 'emulator-password',
+      );
+      resumeMessage = 'Restore status: rejected';
+    }
     await aliceInvites.send(bob.code);
     final secondInvite = (await aliceInvites.invitations()).singleWhere(
       (invite) => invite.status == 'pending',
@@ -282,7 +519,7 @@ void main() {
     await waitFor('Import a demo story');
     await tester.ensureVisible(find.text('Import a demo story'));
     await tester.tap(find.text('Import a demo story'));
-    await waitFor('No restore has been started.');
+    await waitFor(resumeMessage);
     await tester.pageBack();
     await tester.pumpAndSettle();
 
@@ -313,7 +550,7 @@ void main() {
         ),
       ),
     );
-    await waitFor('No restore has been started.');
+    await waitFor(resumeMessage);
     await tester.tap(find.text('Choose backup JSON'));
     await waitFor('Unexpected character');
     await tester.tap(find.text('Choose backup JSON'));
@@ -373,7 +610,13 @@ void main() {
     );
     await expectLater(
       aliceWriter.addPost(sessionId: roomId, content: 'Not during review'),
-      throwsA(isA<FirebaseException>()),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'The room is locked for a story restore.',
+        ),
+      ),
     );
     await auth.signOut();
     await waitFor('The signed-in account changed. Return and sign in again.');
@@ -599,9 +842,17 @@ void main() {
     );
     expect(postsWithNew.last['content'], 'New encrypted post');
     expect(postsWithNew.last['quotedContent'], 'The beginning');
-    await bobWriter.editPost(
+    final initialVersion =
+        (await restore.loadRoomPosts(
+              sessionId: roomId,
+              identity: bobKey,
+              includeEditVersions: true,
+            )).singleWhere((post) => post['id'] == newPostId)['editVersion']
+            as StagedPostVersion;
+    await bobWriter.editPostIfUnchanged(
       sessionId: roomId,
       postId: newPostId,
+      version: initialVersion,
       newContent: 'Edited encrypted post',
       contentRuns: '',
     );
@@ -612,15 +863,32 @@ void main() {
     expect(postsWithNew.last['content'], 'Edited encrypted post');
     expect(postsWithNew.last['contentRuns'], isNull);
     expect(postsWithNew.last['quotedContent'], 'The beginning');
+    final editedVersion =
+        (await restore.loadRoomPosts(
+              sessionId: roomId,
+              identity: bobKey,
+              includeEditVersions: true,
+            )).singleWhere((post) => post['id'] == newPostId)['editVersion']
+            as StagedPostVersion;
+    await expectLater(
+      bobWriter.editPostIfUnchanged(
+        sessionId: roomId,
+        postId: newPostId,
+        version: initialVersion,
+        newContent: 'Stale content',
+      ),
+      throwsA(isA<StagedPostConflictException>()),
+    );
     await auth.signOut();
     await accounts.signIn(
       email: 'android-alice@example.invalid',
       password: 'emulator-password',
     );
     await expectLater(
-      aliceWriter.editPost(
+      aliceWriter.editPostIfUnchanged(
         sessionId: roomId,
         postId: newPostId,
+        version: editedVersion,
         newContent: 'Forbidden edit',
       ),
       throwsA(isA<FirebaseException>()),
@@ -639,6 +907,15 @@ void main() {
       password: 'emulator-password',
     );
     await bobWriter.deletePost(sessionId: roomId, postId: newPostId);
+    await expectLater(
+      bobWriter.editPostIfUnchanged(
+        sessionId: roomId,
+        postId: newPostId,
+        version: editedVersion,
+        newContent: 'Deleted post',
+      ),
+      throwsA(isA<StagedPostConflictException>()),
+    );
     expect(
       (await room.collection('posts').doc(newPostId).get()).exists,
       isFalse,
@@ -653,38 +930,404 @@ void main() {
         ),
       ),
     );
-    await waitFor('View published demo story');
-    await tester.ensureVisible(find.text('View published demo story'));
-    await tester.tap(find.text('View published demo story'));
-    await waitFor('Open published story');
+    await waitFor('Open demo room');
+    await tester.ensureVisible(find.text('Open demo room'));
+    await tester.tap(find.text('Open demo room'));
+    await waitFor('Open room');
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '000000');
     await tester.enterText(
       find.widgetWithText(TextField, 'Account password'),
       'emulator-password',
     );
-    await tester.ensureVisible(find.text('Open published story'));
-    await tester.tap(find.text('Open published story'));
+    await tester.ensureVisible(find.text('Open room'));
+    await tester.tap(find.text('Open room'));
     await waitFor('The password or PIN is incorrect.');
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '654321');
     await tester.enterText(
       find.widgetWithText(TextField, 'Account password'),
       'emulator-password',
     );
-    await tester.ensureVisible(find.text('Open published story'));
-    await tester.tap(find.text('Open published story'));
+    await tester.ensureVisible(find.text('Open room'));
+    await tester.tap(find.text('Open room'));
     await waitFor('Posts: 2');
     expect(find.text('The beginning'), findsOneWidget);
     expect(find.text('Story', findRichText: true), findsOneWidget);
+
+    final editor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    final quoteAlice = find.byKey(const ValueKey('quote-post-post-alice'));
+    await tester.ensureVisible(quoteAlice);
+    await tester.tap(quoteAlice);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Replying to Alice'), findsOneWidget);
+    editor.setText('  ');
+    await tester.pump();
+    await tester.pump();
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Send post'))
+          .onPressed,
+      isNull,
+    );
+    editor.setText('  A new editor post  ');
+    await tester.pump();
+    await tester.pump();
+    final expectedRuns = jsonDecode(encodeEditorRuns(editor.runs));
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Discard draft?'), findsOneWidget);
+    await tester.tap(find.text('Keep editing'));
+    await tester.pumpAndSettle();
+    expect(editor.plainText, '  A new editor post  ');
+    await tester.ensureVisible(find.text('Send post'));
+    await tester.tap(find.text('Send post'));
+    await waitFor('Post sent.');
+    expect(find.text('Posts: 3'), findsOneWidget);
+    expect(editor.plainText, isEmpty);
+    final createdPosts = await room.collection('posts').get();
+    final editorPost = createdPosts.docs.singleWhere(
+      (doc) => doc.id != 'post' && doc.id != 'post-alice',
+    );
+    expect(editorPost.data()['encrypted'], isTrue);
+    expect(editorPost.data()['content'], isNot('A new editor post'));
+    expect(editorPost.data()['contentRuns'], isNot(jsonEncode(expectedRuns)));
+    final refreshed = await restore.loadPublishedPosts(
+      sessionId: roomId,
+      identity: bobKey,
+    );
+    final decrypted = refreshed.singleWhere(
+      (post) => post['id'] == editorPost.id,
+    );
+    expect(decrypted['content'], 'A new editor post');
+    expect(jsonDecode(decrypted['contentRuns'] as String), expectedRuns);
+    expect(decrypted['quotedPostId'], 'post-alice');
+    expect(decrypted['quotedContent'], 'The beginning');
+    expect(decrypted['quotedAuthor'], 'Alice before migration');
+    expect(editor.plainText, isEmpty);
+    expect(find.textContaining('Replying to Alice'), findsNothing);
+    await tester.drag(find.byType(ListView).first, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    expect(find.text('A new editor post', findRichText: true), findsOneWidget);
+    expect(find.byKey(const ValueKey('delete-post-post-alice')), findsNothing);
+    expect(find.byKey(const ValueKey('edit-post-post-alice')), findsNothing);
+    final deleteEditorPost = find.byKey(
+      ValueKey('delete-post-${editorPost.id}'),
+    );
+    expect(deleteEditorPost, findsOneWidget);
+    editor.setText('Draft kept during deletion');
+    await tester.pump();
+    await tester.pump();
+    final editRestoredPost = find.byKey(const ValueKey('edit-post-post'));
+    await tester.ensureVisible(editRestoredPost);
+    await tester.tap(editRestoredPost);
+    await tester.pumpAndSettle();
+    final restoredEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    expect(restoredEditor.plainText, 'Story');
+    expect(restoredEditor.runs.single.bold, isTrue);
+    expect(restoredEditor.runs.single.speaker, isNull);
+    await tester.ensureVisible(find.text('Cancel edit'));
+    await tester.tap(find.text('Cancel edit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Keep editing'));
+    await tester.pumpAndSettle();
+    expect(restoredEditor.plainText, 'Story');
+    await tester.tap(find.text('Cancel edit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(editor.plainText, 'Draft kept during deletion');
+
+    await tester.ensureVisible(editRestoredPost);
+    await tester.tap(editRestoredPost);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Save edit'));
+    await tester.tap(find.text('Save edit'));
+    await waitFor('Post edited.');
+    expect(editor.plainText, 'Draft kept during deletion');
+    final editedStory = (await restore.loadPublishedPosts(
+      sessionId: roomId,
+      identity: bobKey,
+    )).singleWhere((post) => post['id'] == 'post');
+    final storyRuns = jsonDecode(editedStory['contentRuns'] as String) as List;
+    expect(storyRuns.single['bold'], isTrue);
+    expect(storyRuns.single['speaker'], isNull);
+    expect(editedStory['content'], 'Story');
+
+    final editEditorPost = find.byKey(ValueKey('edit-post-${editorPost.id}'));
+    await tester.ensureVisible(editEditorPost);
+    await tester.tap(editEditorPost);
+    await tester.pumpAndSettle();
+    final editBox = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    editBox.setText('Edited from the demo room');
+    await tester.pump();
+    await tester.pump();
+    final editedRuns = jsonDecode(encodeEditorRuns(editBox.runs));
+    await tester.ensureVisible(find.text('Save edit'));
+    await tester.tap(find.text('Save edit'));
+    await waitFor('Post edited.');
+    expect(editor.plainText, 'Draft kept during deletion');
+    final editedCiphertext =
+        (await room.collection('posts').doc(editorPost.id).get()).data()!;
+    expect(editedCiphertext['content'], isNot('Edited from the demo room'));
+    expect(editedCiphertext['contentRuns'], isNot(jsonEncode(editedRuns)));
+    final editedPost = (await restore.loadPublishedPosts(
+      sessionId: roomId,
+      identity: bobKey,
+    )).singleWhere((post) => post['id'] == editorPost.id);
+    expect(editedPost['content'], 'Edited from the demo room');
+    expect(jsonDecode(editedPost['contentRuns'] as String), editedRuns);
+
+    await tester.ensureVisible(editEditorPost);
+    await tester.tap(editEditorPost);
+    await tester.pumpAndSettle();
+    final staleEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    staleEditor.setText('My unsaved edit');
+    await tester.pump();
+    await tester.pump();
+    final raceVersion =
+        (await restore.loadRoomPosts(
+              sessionId: roomId,
+              identity: bobKey,
+              includeEditVersions: true,
+            )).singleWhere((post) => post['id'] == editorPost.id)['editVersion']
+            as StagedPostVersion;
+    Future<bool> competingEdit(String text) async {
+      try {
+        await bobWriter.editPostIfUnchanged(
+          sessionId: roomId,
+          postId: editorPost.id,
+          version: raceVersion,
+          newContent: text,
+        );
+        return true;
+      } on StagedPostConflictException {
+        return false;
+      }
+    }
+
+    final results = await Future.wait([
+      competingEdit('Another device one'),
+      competingEdit('Another device two'),
+    ]);
+    expect(results.where((result) => result), hasLength(1));
+    await tester.ensureVisible(find.text('Save edit'));
+    await tester.tap(find.text('Save edit'));
+    await waitFor(
+      'This post changed or was deleted elsewhere. Your edit was not saved. Refresh to compare; copy your edit before cancelling it and starting again.',
+    );
+    expect(staleEditor.plainText, 'My unsaved edit');
+    await tester.ensureVisible(find.text('Refresh story'));
+    await tester.tap(find.text('Refresh story'));
+    await waitFor('Story refreshed.');
+    expect(staleEditor.plainText, 'My unsaved edit');
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Save edit'))
+          .onPressed,
+      isNull,
+    );
+    await tester.ensureVisible(find.text('Cancel edit'));
+    await tester.tap(find.text('Cancel edit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(editor.plainText, 'Draft kept during deletion');
+
+    final unsupportedId = await bobWriter.addPost(
+      sessionId: roomId,
+      content: 'Unsupported formatting',
+      contentRuns: '[{"text":"Unsupported formatting","link":"example"}]',
+    );
+    await tester.ensureVisible(find.text('Refresh story'));
+    await tester.tap(find.text('Refresh story'));
+    await waitFor('Story refreshed.');
+    final unsupportedEdit = find.byKey(ValueKey('edit-post-$unsupportedId'));
+    await tester.scrollUntilVisible(
+      unsupportedEdit,
+      120,
+      scrollable: find.descendant(
+        of: find.byType(ListView).first,
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(unsupportedEdit);
+    await waitFor('Cannot edit this post: Unsupported post formatting.');
+    expect(editor.plainText, 'Draft kept during deletion');
+    expect(
+      (await room.collection('posts').doc(unsupportedId).get()).exists,
+      isTrue,
+    );
+    await bobWriter.deletePost(sessionId: roomId, postId: unsupportedId);
+    await tester.ensureVisible(find.text('Refresh story'));
+    await tester.tap(find.text('Refresh story'));
+    await waitFor('Story refreshed.');
+
+    await tester.ensureVisible(deleteEditorPost);
+    await tester.tap(deleteEditorPost);
+    await tester.pumpAndSettle();
+    expect(find.text('Delete post?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(
+      (await room.collection('posts').doc(editorPost.id).get()).exists,
+      isTrue,
+    );
+    expect(editor.plainText, 'Draft kept during deletion');
+    await tester.tap(deleteEditorPost);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await waitFor('Post deleted.');
+    expect(find.text('Posts: 2'), findsOneWidget);
+    expect(
+      (await room.collection('posts').doc(editorPost.id).get()).exists,
+      isFalse,
+    );
+    expect(editor.plainText, 'Draft kept during deletion');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedPublishedStoryDemo(
+          auth: auth,
+          firestore: firestore,
+          functions: functions,
+          account: StagedAccount(
+            uid: bob.uid,
+            code: bob.code,
+            name: 'Stale name',
+          ),
+          room: StagedRoom(
+            id: roomId,
+            requestId: 'unused',
+            participants: [alice.code, bob.code],
+          ),
+        ),
+      ),
+    );
+    await tester.enterText(find.widgetWithText(TextField, 'PIN'), '654321');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Account password'),
+      'emulator-password',
+    );
+    await tester.tap(find.text('Open room'));
+    await waitFor('Posts: 2');
+    final failingEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    failingEditor.setText('Unsent draft');
+    await tester.pump();
+    await tester.pump();
+    await tester.ensureVisible(find.text('Send post'));
+    await tester.tap(find.text('Send post'));
+    await waitFor(
+      'Post could not be confirmed: The signed-in account changed.\n'
+      'It may have been sent; refresh and check before retrying.',
+    );
+    expect(failingEditor.plainText, 'Unsent draft');
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Send post'))
+          .onPressed,
+      isNull,
+    );
+    await tester.ensureVisible(find.text('Refresh story'));
+    await tester.tap(find.text('Refresh story'));
+    await waitFor(
+      'Story refreshed. Check whether your draft was sent before retrying.',
+    );
+    expect(failingEditor.plainText, 'Unsent draft');
+
+    final deleteRestoredPost = find.byKey(const ValueKey('delete-post-post'));
+    await tester.ensureVisible(deleteRestoredPost);
+    await tester.tap(deleteRestoredPost);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await waitFor(
+      'Deletion could not be confirmed: The signed-in account changed.\n'
+      'It may have been deleted; refresh and check before retrying.',
+    );
+    expect((await room.collection('posts').doc('post').get()).exists, isTrue);
+    expect(failingEditor.plainText, 'Unsent draft');
+    expect(tester.widget<TextButton>(deleteRestoredPost).onPressed, isNull);
+    await tester.ensureVisible(find.text('Refresh story'));
+    await tester.tap(find.text('Refresh story'));
+    await waitFor('Story refreshed.');
+    expect(failingEditor.plainText, 'Unsent draft');
+
+    await tester.ensureVisible(find.byKey(const ValueKey('edit-post-post')));
+    await tester.tap(find.byKey(const ValueKey('edit-post-post')));
+    await tester.pumpAndSettle();
+    final failingEdit = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    failingEdit.setText('Unconfirmed edit');
+    await tester.pump();
+    await tester.pump();
+    await tester.ensureVisible(find.text('Save edit'));
+    await tester.tap(find.text('Save edit'));
+    await waitFor(
+      'Edit could not be confirmed: The signed-in account changed.\n'
+      'It may have been saved; refresh and check before retrying.',
+    );
+    expect(failingEdit.plainText, 'Unconfirmed edit');
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Save edit'))
+          .onPressed,
+      isNull,
+    );
+    await tester.ensureVisible(find.text('Refresh story'));
+    await tester.tap(find.text('Refresh story'));
+    await waitFor(
+      'Story refreshed. Check whether your edit was saved before retrying.',
+    );
+    expect(failingEdit.plainText, 'Unconfirmed edit');
+
     await auth.signOut();
     await waitFor('The signed-in account changed. Return and sign in again.');
     expect(find.text('The beginning'), findsNothing);
     expect(find.text('Story', findRichText: true), findsNothing);
+    expect(find.byType(SuperEditorBox), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('duplicate names remain recoverable on Android', (tester) async {
+    final accounts = StagedAccountService(auth: auth, firestore: firestore);
+    final name = 'Name${DateTime.now().microsecondsSinceEpoch}';
+    final first = await accounts.register(
+      email: '$name-first@example.invalid',
+      password: 'emulator-password',
+      name: name,
+    );
+    await auth.signOut();
+    await expectLater(
+      accounts.register(
+        email: '$name-second@example.invalid',
+        password: 'emulator-password',
+        name: name,
+      ),
+      throwsA(isA<StagedNameUnavailable>()),
+    );
+    final recovered = await accounts.completeRegistration('${name}b');
+    expect(recovered.uid, isNot(first.uid));
+    expect(recovered.code, isNot(first.code));
   });
 
   testWidgets('demo screen creates, confirms and unlocks an account', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(1200, 3600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     Future<void> waitFor(String text) async {
       await tester.runAsync(() async {
         for (var i = 0; i < 300; i++) {
@@ -748,6 +1391,34 @@ void main() {
     await tester.ensureVisible(find.text('Confirm saved key'));
     await tester.tap(find.text('Confirm saved key'));
     await waitFor('Unlock UiTester');
+
+    final accounts = StagedAccountService(auth: auth, firestore: firestore);
+    final uiAccount = await accounts.currentAccount();
+    await auth.signOut();
+    final partner = await accounts.register(
+      email: 'ui-partner@example.invalid',
+      password: 'emulator-password',
+      name: 'UiPartner',
+    );
+    await StagedRoomInvites(
+      auth: auth,
+      firestore: firestore,
+      accountUid: partner.uid,
+    ).send(uiAccount.code);
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'ui@example.invalid',
+      password: 'emulator-password',
+    );
+    final roomService = StagedRoomInvites(
+      auth: auth,
+      firestore: firestore,
+      accountUid: uiAccount.uid,
+    );
+    final invitation = (await roomService.invitations()).single;
+    await roomService.respond(invitation.id, accept: true);
+    final roomId = (await roomService.rooms()).single.id;
+
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '123456');
     await tester.enterText(
       find.widgetWithText(TextField, 'Account password'),
@@ -758,6 +1429,9 @@ void main() {
     await tester.ensureVisible(find.text('Unlock with password and PIN'));
     await tester.tap(find.text('Unlock with password and PIN'));
     await waitFor('Demo account unlocked: UiTester');
+    expect(find.byType(StagedRoomInvitesDemo), findsOneWidget);
+    await waitFor('Participants: ${partner.code}, ${uiAccount.code}');
+    expect(find.text('Room: $roomId'), findsNWidgets(2));
     await tester.ensureVisible(find.text('Lock'));
     await tester.tap(find.text('Lock'));
     await waitFor('Unlock UiTester');
@@ -765,6 +1439,17 @@ void main() {
     await tester.ensureVisible(find.text('Unlock with device PIN'));
     await tester.tap(find.text('Unlock with device PIN'));
     await waitFor('Demo account unlocked: UiTester');
+    await tester.runAsync(() async {
+      for (var i = 0; i < 300; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        final button = find.widgetWithText(OutlinedButton, 'Sign out');
+        if (button.evaluate().isNotEmpty &&
+            tester.widget<OutlinedButton>(button).onPressed != null) {
+          return;
+        }
+      }
+    });
     await tester.ensureVisible(find.text('Sign out'));
     await tester.tap(find.text('Sign out'));
     await waitFor('Create an account');
@@ -800,6 +1485,8 @@ void main() {
         }
       });
       expect(find.text('Create an account'), findsOneWidget);
+      expect(find.byType(LoginScreen), findsOneWidget);
+      expect(find.byType(StagedAccountDemo), findsOneWidget);
       await tester.pumpAndSettle();
       final demoApp = Firebase.app('lore-migration-demo');
       expect(demoApp.options.projectId, 'demo-lore-migration');
@@ -850,6 +1537,24 @@ void main() {
         originalUid,
       );
       expect(auth.currentUser?.uid, originalUid);
+      await tester.enterText(find.widgetWithText(TextField, 'PIN'), '123456');
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Account password'),
+        'emulator-password',
+      );
+      await tester.ensureVisible(find.text('Unlock with password and PIN'));
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Unlock with password and PIN'));
+        for (var i = 0; i < 300; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          await tester.pump();
+          if (find.text('Demo account unlocked: $name').evaluate().isNotEmpty) {
+            return;
+          }
+        }
+      });
+      expect(find.text('Demo account unlocked: $name'), findsOneWidget);
+      expect(find.byType(StagedRoomInvitesDemo), findsOneWidget);
       await FirebaseAuth.instanceFor(app: demoApp).signOut();
       expect(auth.currentUser?.uid, originalUid);
       await tester.pumpWidget(const SizedBox.shrink());

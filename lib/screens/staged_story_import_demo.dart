@@ -203,6 +203,7 @@ class _StagedStoryImportDemoState extends State<StagedStoryImportDemo> {
               'review',
               'approved',
               'rejected',
+              'cancelled',
               'completed',
             ].contains(status) ||
             importer is! String ||
@@ -273,7 +274,12 @@ class _StagedStoryImportDemoState extends State<StagedStoryImportDemo> {
       (code) => code != widget.account.code,
     );
     if (_status != null &&
-        (!['uploading', 'verifying', 'rejected'].contains(_status) ||
+        (![
+              'uploading',
+              'verifying',
+              'rejected',
+              'cancelled',
+            ].contains(_status) ||
             _importer != widget.account.code ||
             _reviewer != partner)) {
       throw StateError(
@@ -302,6 +308,17 @@ class _StagedStoryImportDemoState extends State<StagedStoryImportDemo> {
         _pin.clear();
         _password.clear();
       }
+    }
+  }
+
+  Future<void> _cancelUpload() async {
+    await _restore.cancelUpload(sessionId: widget.room.id);
+    _requireUser();
+    await _refreshStatus();
+    if (mounted && !_invalidated) {
+      setState(
+        () => _notice = 'Upload cancelled. The room is available again.',
+      );
     }
   }
 
@@ -382,6 +399,10 @@ class _StagedStoryImportDemoState extends State<StagedStoryImportDemo> {
                   'After partner approval, select the same backup and author mapping '
                   'to verify and publish. Keep the original backup safe.',
                 ),
+                const Text(
+                  'Import only into an empty room. The server will refuse to '
+                  'start if the room already contains posts.',
+                ),
                 TextButton(
                   onPressed: _busy || _invalidated
                       ? null
@@ -395,8 +416,18 @@ class _StagedStoryImportDemoState extends State<StagedStoryImportDemo> {
                             : 'Restore status: $_status'
                       : 'Restore status not loaded.',
                 ),
+                if (_statusLoaded &&
+                    (_status == 'uploading' || _status == 'verifying') &&
+                    _importer == widget.account.code)
+                  TextButton(
+                    onPressed: _busy || _invalidated
+                        ? null
+                        : () => _run(_cancelUpload),
+                    child: const Text('Cancel unfinished upload'),
+                  ),
                 const Text(
                   'If an upload is interrupted, refresh its status before retrying. '
+                  'The importer can cancel an unfinished upload to reopen the room. '
                   'Retries replace staged data only; an already requested review cannot be restarted unless rejected. '
                   'If publishing is interrupted, refresh and retry with the same backup and mapping.',
                 ),

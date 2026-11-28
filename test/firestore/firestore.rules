@@ -11,6 +11,13 @@ service cloud.firestore {
       return passwordUser() && request.auth.uid == uid;
     }
 
+    function recentlyAuthenticated() {
+      return passwordUser() &&
+        request.auth.token.auth_time is int &&
+        timestamp.value(request.auth.token.auth_time * 1000) <= request.time &&
+        timestamp.value(request.auth.token.auth_time * 1000) > request.time - duration.value(5, 'm');
+    }
+
     function account(uid) {
       return /databases/$(database)/documents/accounts_v2/$(uid);
     }
@@ -49,6 +56,10 @@ service cloud.firestore {
 
     function roomKey(id, code) {
       return /databases/$(database)/documents/sessions_v2/$(id)/keys/$(code);
+    }
+
+    function postGuard(id) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/write_guards/posts;
     }
 
     function registeredUser() {
@@ -93,6 +104,33 @@ service cloud.firestore {
           (data.publicKey is string && data.publicKey.matches('^[A-Za-z0-9+/]{43}=$')));
     }
 
+    function validIdentity(data) {
+      return data.keys().hasOnly(['publicKey', 'pinEnvelope', 'recoveryEnvelope']) &&
+        data.keys().hasAll(['publicKey', 'pinEnvelope', 'recoveryEnvelope']) &&
+        data.publicKey is string &&
+        data.publicKey.matches('^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$') &&
+        data.pinEnvelope is map &&
+        data.pinEnvelope.keys().hasOnly(['version', 'salt', 'nonce', 'ciphertext']) &&
+        data.pinEnvelope.keys().hasAll(['version', 'salt', 'nonce', 'ciphertext']) &&
+        data.pinEnvelope.version is int &&
+        data.pinEnvelope.version == 2 &&
+        data.pinEnvelope.salt is string &&
+        data.pinEnvelope.salt.matches('^[A-Za-z0-9+/]{21}[AQgw]==$') &&
+        data.pinEnvelope.nonce is string &&
+        data.pinEnvelope.nonce.matches('^[A-Za-z0-9+/]{16}$') &&
+        data.pinEnvelope.ciphertext is string &&
+        data.pinEnvelope.ciphertext.matches('^[A-Za-z0-9+/]{64}$') &&
+        data.recoveryEnvelope is map &&
+        data.recoveryEnvelope.keys().hasOnly(['version', 'nonce', 'ciphertext']) &&
+        data.recoveryEnvelope.keys().hasAll(['version', 'nonce', 'ciphertext']) &&
+        data.recoveryEnvelope.version is int &&
+        data.recoveryEnvelope.version == 1 &&
+        data.recoveryEnvelope.nonce is string &&
+        data.recoveryEnvelope.nonce.matches('^[A-Za-z0-9+/]{16}$') &&
+        data.recoveryEnvelope.ciphertext is string &&
+        data.recoveryEnvelope.ciphertext.matches('^[A-Za-z0-9+/]{64}$');
+    }
+
     match /accounts_v2/{uid} {
       allow get: if owner(uid);
       allow create: if owner(uid) &&
@@ -118,7 +156,8 @@ service cloud.firestore {
         (
           (!resource.data.keys().hasAny(['publicKey']) &&
             (!request.resource.data.keys().hasAny(['publicKey']) ||
-              getAfter(identity(request.auth.uid)).data.publicKey == request.resource.data.publicKey)) ||
+              (recentlyAuthenticated() &&
+                getAfter(identity(request.auth.uid)).data.publicKey == request.resource.data.publicKey))) ||
           (resource.data.keys().hasAny(['publicKey']) &&
             request.resource.data.get('publicKey', null) == resource.data.publicKey)
         );
@@ -137,7 +176,19 @@ service cloud.firestore {
     }
 
     match /private_v2/{uid}/{document=**} {
-      allow read, write: if owner(uid);
+      allow read: if owner(uid);
+      allow write: if owner(uid) && document != /data/identity;
+    }
+
+    match /private_v2/{uid}/data/identity {
+      allow create: if owner(uid) && recentlyAuthenticated() &&
+        exists(account(uid)) &&
+        validIdentity(request.resource.data) &&
+        getAfter(profile(get(account(uid)).data.code)).data.uid == uid &&
+        getAfter(profile(get(account(uid)).data.code)).data.publicKey == request.resource.data.publicKey;
+      allow update: if owner(uid) && recentlyAuthenticated() &&
+        validIdentity(request.resource.data) &&
+        request.resource.data.publicKey == resource.data.publicKey;
     }
 
     match /interests_v2/{id} {
@@ -196,7 +247,7 @@ service cloud.firestore {
             'authorCode', 'authorName', 'content', 'contentIv', 'contentRuns',
             'contentRunsIv', 'quotedContent', 'quotedContentIv', 'quotedPostId',
             'quotedAuthor', 'characterName', 'locationName', 'textColor',
-            'chapter', 'createdAt', 'edited', 'editedAt', 'encrypted'
+            'chapter', 'createdAt', 'edited', 'editedAt', 'encrypted', 'revision'
           ]) &&
           data.keys().hasAll([
             'authorCode', 'authorName', 'content', 'contentIv', 'createdAt', 'encrypted'
@@ -216,7 +267,9 @@ service cloud.firestore {
           optionalText(data, 'chapter') &&
           (data.get('textColor', null) == null || data.get('textColor', null) is int) &&
           (data.get('edited', null) == null || data.get('edited', null) is bool) &&
-          (data.get('editedAt', null) == null || data.get('editedAt', null) is timestamp);
+          (data.get('editedAt', null) == null || data.get('editedAt', null) is timestamp) &&
+          (!('revision' in data) ||
+            (data.revision is int && data.revision >= 0 && data.revision <= 9007199254740991));
       }
 
       function validRoomKey(data) {
@@ -232,7 +285,19 @@ service cloud.firestore {
 
       function normalWritesAllowed() {
         return !exists(restore(id)) ||
-          get(restore(id)).data.status in ['completed', 'rejected'];
+          get(restore(id)).data.status in ['completed', 'rejected', 'cancelled'];
+      }
+
+      function checkingImporter() {
+        return exists(restore(id)) &&
+          get(restore(id)).data.status == 'uploading' &&
+          get(restore(id)).data.importerCode == userCode();
+      }
+
+      function postGuardAdvanced() {
+        return existsAfter(postGuard(id)) &&
+          getAfter(postGuard(id)).data.revision ==
+            (exists(postGuard(id)) ? get(postGuard(id)).data.revision + 1 : 1);
       }
 
       function publishingImporter() {
@@ -271,11 +336,14 @@ service cloud.firestore {
       }
 
       match /posts/{postId} {
-        allow read: if member() && (normalWritesAllowed() || publishingImporter());
+        allow read: if member() &&
+          (normalWritesAllowed() || checkingImporter() || publishingImporter());
         allow create: if member() &&
           validPost(request.resource.data) &&
           (
             (normalWritesAllowed() &&
+              postGuardAdvanced() &&
+              request.resource.data.get('revision', 0) == 0 &&
               exists(roomKey(id, get(session(id)).data.participants[0])) &&
               exists(roomKey(id, get(session(id)).data.participants[1])) &&
               request.resource.data.authorCode == userCode() &&
@@ -287,13 +355,27 @@ service cloud.firestore {
           normalWritesAllowed() &&
           resource.data.authorCode == userCode() &&
           validPost(request.resource.data) &&
+          request.resource.data.revision == resource.data.get('revision', 0) + 1 &&
+          request.resource.data.contentIv != resource.data.contentIv &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'content', 'contentIv', 'contentRuns', 'contentRunsIv',
-            'textColor', 'edited', 'editedAt'
+            'textColor', 'edited', 'editedAt', 'revision'
           ]);
         allow delete: if member() &&
           normalWritesAllowed() &&
           resource.data.authorCode == userCode();
+      }
+
+      match /write_guards/{guardId} {
+        allow read: if guardId == 'posts' && member();
+        allow create: if guardId == 'posts' && member() && normalWritesAllowed() &&
+          request.resource.data.keys().hasOnly(['revision']) &&
+          request.resource.data.revision == 1;
+        allow update: if guardId == 'posts' && member() && normalWritesAllowed() &&
+          request.resource.data.keys().hasOnly(['revision']) &&
+          resource.data.revision is int &&
+          request.resource.data.revision == resource.data.revision + 1 &&
+          request.resource.data.revision <= 9007199254740991;
       }
 
       match /story_metadata/{chunkId} {
@@ -307,40 +389,9 @@ service cloud.firestore {
         // complete a restore after comparing the frozen and published sets.
         // Approval must carry the review version that the reviewer inspected.
         allow read: if restoreId == 'state' && member();
-        allow create: if restoreId == 'state' && member() &&
-          request.resource.data.keys().hasOnly([
-            'status', 'importerCode', 'reviewerCode', 'postCount', 'metadataCount',
-            'reviewVersion', 'decisionVersion'
-          ]) &&
-          request.resource.data.keys().hasAll([
-            'status', 'importerCode', 'reviewerCode', 'postCount', 'metadataCount',
-            'reviewVersion', 'decisionVersion'
-          ]) &&
-          request.resource.data.status == 'uploading' &&
-          request.resource.data.importerCode == userCode() &&
-          request.resource.data.reviewerCode != userCode() &&
-          request.resource.data.reviewerCode in get(session(id)).data.participants &&
-          exists(roomKey(id, get(session(id)).data.participants[0])) &&
-          exists(roomKey(id, get(session(id)).data.participants[1])) &&
-          request.resource.data.postCount is int &&
-          request.resource.data.postCount >= 0 &&
-          request.resource.data.metadataCount is int &&
-          request.resource.data.metadataCount > 0 &&
-          request.resource.data.metadataCount <= 1000000 &&
-          request.resource.data.reviewVersion is int &&
-          request.resource.data.reviewVersion == 0 &&
-          request.resource.data.decisionVersion is int &&
-          request.resource.data.decisionVersion == 0;
+        // Only the trusted start function may create or restart a restore.
         allow update: if restoreId == 'state' && member() &&
           (
-            (resource.data.status == 'uploading' &&
-              resource.data.importerCode == userCode() &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['postCount', 'metadataCount']) &&
-              request.resource.data.postCount is int &&
-              request.resource.data.postCount >= 0 &&
-              request.resource.data.metadataCount is int &&
-              request.resource.data.metadataCount > 0 &&
-              request.resource.data.metadataCount <= 1000000) ||
             (resource.data.status == 'uploading' &&
               resource.data.importerCode == userCode() &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reviewVersion']) &&
@@ -350,15 +401,10 @@ service cloud.firestore {
               resource.data.importerCode == userCode() &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
               request.resource.data.status == 'review') ||
-            (resource.data.status in ['verifying', 'rejected'] &&
+            (resource.data.status in ['uploading', 'verifying'] &&
               resource.data.importerCode == userCode() &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'postCount', 'metadataCount']) &&
-              request.resource.data.postCount is int &&
-              request.resource.data.postCount >= 0 &&
-              request.resource.data.metadataCount is int &&
-              request.resource.data.metadataCount > 0 &&
-              request.resource.data.metadataCount <= 1000000 &&
-              request.resource.data.status == 'uploading') ||
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+              request.resource.data.status == 'cancelled') ||
             (resource.data.status == 'review' &&
               resource.data.reviewerCode == userCode() &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'decisionVersion']) &&

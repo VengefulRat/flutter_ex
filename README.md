@@ -21,6 +21,12 @@ samples, guidance on mobile development, and a full API reference.
 The migration services and rules are incomplete and are not connected to the
 production app. Do not deploy the rules or function under `test/firestore`.
 The function is intentionally restricted to the local demo emulators.
+The test rules bind identity creation to its public profile and prevent
+client-side deletion or public-key replacement. They validate envelope
+structure, not whether an envelope decrypts to the correct key. Account
+deletion still needs a separately designed trusted flow.
+Identity setup and envelope updates require password authentication within
+the previous five minutes; normal identity reads do not.
 
 Install the emulator function dependencies with `npm ci` in
 `test/firestore/functions`. From `test/firestore`, run:
@@ -28,6 +34,7 @@ Install the emulator function dependencies with `npm ci` in
 ```
 firebase emulators:exec --project demo-lore-migration --only auth,firestore,functions --config firebase.json "node --test restore_finalizer_test.js auth_rules_integration_test.js"
 firebase emulators:exec --project demo-lore-migration --only firestore --config firebase.json "node --test account_rules_test.js"
+node --test functions/finalize_restore_test.js functions/start_restore_test.js
 ```
 
 For the Android integration test, start the Auth, Firestore and Functions
@@ -40,8 +47,9 @@ The standalone account demo can be launched with
 `flutter run -t lib/migration_demo.dart -d <android-emulator>`, while the local
 Auth, Firestore and Functions emulators are running. It uses only the demo
 project and local emulators; it does not connect to live accounts. After
-unlocking, users can send, accept or decline demo room invitations using account
-codes and see their demo rooms. Verify your partner's code before inviting them.
+unlocking, the demo home loads the account's demo invitations and rooms.
+Users can send, accept or decline invitations using account codes and access
+the demo story tools. Verify your partner's code before inviting them.
 Refresh after an interrupted request before retrying, because it may already
 have succeeded.
 For a demo room, a test backup can be selected, its authors mapped to the two
@@ -60,9 +68,23 @@ This switch only works in debug builds and initializes the named demo project
 and local emulators instead of production Firebase. Without it, startup and
 existing accounts remain unchanged. This is not yet production integration:
 the existing home and room screens still use the legacy schema.
-After publishing, a read-only demo view can unlock and display the restored
-posts using the room's text renderer. The full room screen is not yet connected
-to the new service; it still uses the legacy schema.
+The debug entry uses the app's sign-in route with the isolated account flow;
+normal sign-in continues to use the legacy backend until rollout is ready.
+The demo home is not the production home screen.
+The demo room view can open a new room or a completed restored story and send
+encrypted posts using the existing rich-text editor. Both participants need
+identity keys before the room can be opened. An active restore must finish or
+be rejected before normal room use resumes. Participants can edit or delete
+their own posts and quote either participant's posts; quoted text is encrypted
+with the reply. An unsent new-post draft is preserved while editing. Demo
+edits use a transaction to detect changes or deletion since the post was read.
+On a conflict, refresh and copy the unsaved edit before cancelling it and
+starting again. Drafts and unsaved edits are not saved after leaving the view. Import a
+backup only into an empty room: the emulator-only backend refuses to start an
+upload if the room contains posts. If an upload is interrupted, its importer can
+refresh its status and cancel it to reopen the room.
+The full room screen is not yet connected to the new service; it still uses the
+legacy schema.
 The existing room editor now uses a post-writer interface. An encrypted writer
 for the demo schema exists, but is not yet selected by the full room screen;
 room metadata, notifications, and the remaining room features still need to be
@@ -71,5 +93,10 @@ migrated before that switch is safe.
 Finalization compares the approved encrypted staged and published documents;
 it cannot establish that the importer included everything in the original
 backup. The importer must verify that separately, and the other participant
-must review the staged content. Production rollout requires additional
-security review, app integration and real-device validation.
+must review the staged content. A concurrent finalization can still report
+completion if a participant edits a post after another finalizer completed.
+The emulator-only start function checks the room for existing posts in a
+transaction. The test rules require each normal post creation to atomically
+advance a room write guard, so a concurrent write conflicts with that check.
+Production rollout requires production backend and rules, additional security
+review, app integration and real-device validation.

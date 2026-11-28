@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:super_editor/super_editor.dart';
 
@@ -21,11 +23,28 @@ class EditorRun {
   });
 }
 
+String encodeEditorRuns(List<EditorRun> runs) => jsonEncode(
+  runs
+      .map(
+        (run) => {
+          'text': run.text,
+          'bold': run.bold,
+          'italic': run.italic,
+          'underline': run.underline,
+          'color': run.color,
+          'size': run.size,
+          'speaker': run.speaker,
+        },
+      )
+      .toList(),
+);
+
 class SuperEditorBox extends StatefulWidget {
   final String initialText;
   final Color characterColor;
   final String characterName;
   final List<EditorRun>? initialRuns;
+  final bool preserveUnnamedSpeakers;
   final void Function(List<EditorRun> runs, String plain) onPost;
   final void Function(String plain)? onChanged;
   final void Function(List<EditorRun> runs)? onRunsChanged;
@@ -35,6 +54,7 @@ class SuperEditorBox extends StatefulWidget {
     required this.characterColor,
     this.characterName = '',
     this.initialRuns,
+    this.preserveUnnamedSpeakers = false,
     required this.onPost,
     this.onChanged,
     this.onRunsChanged,
@@ -93,9 +113,11 @@ class SuperEditorBoxState extends State<SuperEditorBox> {
     if (initialRuns.isNotEmpty &&
         initialRuns.map((run) => run.text).join() == widget.initialText) {
       for (final run in initialRuns) {
-        final speaker = run.speaker?.trim().isNotEmpty == true
-            ? run.speaker!.trim()
-            : _selectedSpeaker;
+        final speaker = widget.preserveUnnamedSpeakers
+            ? (run.speaker ?? '')
+            : (run.speaker?.trim().isNotEmpty == true
+                  ? run.speaker!.trim()
+                  : _selectedSpeaker);
         if (_sections.isEmpty || _sections.last.speaker != speaker) {
           _sections.add(
             _CharacterSection(
@@ -432,7 +454,9 @@ class _CharacterSectionEditorState extends State<_CharacterSectionEditor> {
               text: '\n',
               color: _fontColor.toARGB32(),
               size: _fontSize,
-              speaker: widget.characterName,
+              speaker: widget.characterName.isEmpty
+                  ? null
+                  : widget.characterName,
             ),
           );
         }
@@ -476,7 +500,7 @@ class _CharacterSectionEditorState extends State<_CharacterSectionEditor> {
             underline: u,
             color: (c ?? Colors.white).toARGB32(),
             size: s ?? _fontSize,
-            speaker: widget.characterName,
+            speaker: widget.characterName.isEmpty ? null : widget.characterName,
           ),
         );
         i = j;

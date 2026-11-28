@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'home_screen.dart';
 import '../theme.dart';
 import '../widgets/shared.dart';
@@ -10,11 +14,33 @@ import '../services/firestore_service.dart';
 import '../widgets/support_link.dart';
 import 'lock_screen.dart';
 import 'web_qr_panel.dart';
+import 'staged_account_demo.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
 class LoginScreen extends StatefulWidget {
   final bool startOnLogin;
-  const LoginScreen({super.key, this.startOnLogin = false});
+  final ({
+    FirebaseAuth auth,
+    FirebaseFirestore firestore,
+    FirebaseFunctions? functions,
+    FlutterSecureStorage? storage,
+  })? _migration;
+
+  const LoginScreen({super.key, this.startOnLogin = false}) : _migration = null;
+
+  const LoginScreen.migration({
+    super.key,
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+    FirebaseFunctions? functions,
+    FlutterSecureStorage? storage,
+  }) : startOnLogin = true,
+       _migration = (
+         auth: auth,
+         firestore: firestore,
+         functions: functions,
+         storage: storage,
+       );
   @override
   State<LoginScreen> createState() => _LoginScreenState();
 }
@@ -32,6 +58,15 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final migration = widget._migration;
+    if (migration != null) {
+      return StagedAccountDemo(
+        auth: migration.auth,
+        firestore: migration.firestore,
+        functions: migration.functions,
+        storage: migration.storage,
+      );
+    }
     final isDesktop = MediaQuery.sizeOf(context).width >= 900;
     final panels = AnimatedSwitcher(
           duration: const Duration(milliseconds: 400),

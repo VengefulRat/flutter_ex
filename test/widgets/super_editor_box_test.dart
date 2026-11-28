@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +8,31 @@ import 'package:super_editor/super_editor.dart';
 import 'package:super_editor/super_editor_test.dart';
 
 void main() {
+  test('encodes all rich-text fields in the room post format', () {
+    final encoded = encodeEditorRuns(const [
+      EditorRun(
+        text: 'Hello',
+        bold: true,
+        italic: true,
+        underline: true,
+        color: 0xFFFF0000,
+        size: 18,
+        speaker: 'Alpha',
+      ),
+    ]);
+    expect(jsonDecode(encoded), [
+      {
+        'text': 'Hello',
+        'bold': true,
+        'italic': true,
+        'underline': true,
+        'color': 0xFFFF0000,
+        'size': 18.0,
+        'speaker': 'Alpha',
+      },
+    ]);
+  });
+
   testWidgets('restores formatting and speaker regions when editing', (
     tester,
   ) async {
@@ -59,6 +86,35 @@ void main() {
     expect(find.text('BETA'), findsOneWidget);
   });
 
+  testWidgets('preserves unnamed formatted runs when requested', (
+    tester,
+  ) async {
+    final key = GlobalKey<SuperEditorBoxState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SuperEditorBox(
+            key: key,
+            initialText: 'Story',
+            initialRuns: const [
+              EditorRun(text: 'Story', bold: true, color: 0xFFFF0000, size: 18),
+            ],
+            preserveUnnamedSpeakers: true,
+            characterColor: Colors.white,
+            characterName: 'Bob',
+            onPost: (_, _) {},
+          ),
+        ),
+      ),
+    );
+    final run = key.currentState!.runs.single;
+    expect(run.text, 'Story');
+    expect(run.bold, isTrue);
+    expect(run.color, 0xFFFF0000);
+    expect(run.size, 18);
+    expect(run.speaker, isNull);
+  });
+
   testWidgets(
     'switching characters inserts an editable box after the current box',
     (tester) async {
@@ -100,7 +156,10 @@ void main() {
       expect(find.text('ARIA'), findsOneWidget);
       expect(find.byType(SuperEditor), findsNWidgets(2));
       expect(
-        tester.widget<SuperEditor>(find.byType(SuperEditor).at(1)).focusNode!.hasFocus,
+        tester
+            .widget<SuperEditor>(find.byType(SuperEditor).at(1))
+            .focusNode!
+            .hasFocus,
         isTrue,
       );
 

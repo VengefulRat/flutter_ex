@@ -7,6 +7,7 @@ const database = `projects/${project}/databases/(default)/documents`;
 const firestore = `http://127.0.0.1:18764/v1/${database}`;
 const auth = 'http://127.0.0.1:18765/identitytoolkit.googleapis.com/v1';
 const callable = `http://127.0.0.1:18766/${project}/us-central1/finalizeStagedRestore`;
+const startCallable = `http://127.0.0.1:18766/${project}/us-central1/startStagedRestore`;
 const room = 'sessions_v2/restore-test';
 const state = `${room}/restore/state`;
 
@@ -15,6 +16,11 @@ function field(value) {
   if (value instanceof Date) return { timestampValue: value.toISOString() };
   if (typeof value === 'number') return { integerValue: String(value) };
   if (typeof value === 'boolean') return { booleanValue: value };
+  if (typeof value === 'object') {
+    return { mapValue: {
+      fields: Object.fromEntries(Object.entries(value).map(([k, v]) => [k, field(v)])),
+    } };
+  }
   return { stringValue: value };
 }
 
@@ -118,7 +124,14 @@ test('only the importer can finalize an exact approved published set', async () 
         uid: user.localId, code, displayName: name,
         displayNameOriginal: name, isDiscoverable: false, publicKey,
       }),
-      write(`private_v2/${user.localId}/data/identity`, { publicKey }),
+      write(`private_v2/${user.localId}/data/identity`, {
+        publicKey,
+        pinEnvelope: {
+          version: 2, salt: Buffer.alloc(16).toString('base64'), nonce,
+          ciphertext: Buffer.alloc(48).toString('base64'),
+        },
+        recoveryEnvelope: { version: 1, nonce, ciphertext: Buffer.alloc(48).toString('base64') },
+      }),
     ], user.idToken);
   }
   await commit([
@@ -126,7 +139,62 @@ test('only the importer can finalize an exact approved published set', async () 
     write(`${room}/keys/${bobCode}`, envelope),
   ], alice.idToken);
   const uploading = { ...approved, status: 'uploading', reviewVersion: 0, decisionVersion: 0 };
-  await commit([write(state, uploading)], alice.idToken);
+  const start = (token, data = {}) => post(startCallable, {
+    data: {
+      sessionId: 'restore-test', importerCode: aliceCode, reviewerCode: bobCode,
+      postCount: 105, metadataCount: 1, ...data,
+    },
+  }, token);
+  assert.equal((await start(null)).status, 401);
+  assert.equal((await start(anonymous.data.idToken)).status, 401);
+  assert.equal((await start(bob.idToken)).status, 403);
+  const directStart = await post(`${firestore}:commit`, {
+    writes: [write(state, uploading)],
+  }, alice.idToken);
+  assert.equal(directStart.status, 403);
+  const livePost = {
+    ...postData(0), authorCode: aliceCode, authorName: 'finalizer-alice',
+  };
+  for (let i = 0; i < 4; i++) {
+    const raceRoom = `sessions_v2/restore-race-${i}`;
+    const guard = `${raceRoom}/write_guards/posts`;
+    const existingGuard = i % 2 === 1;
+    await commit([
+      write(raceRoom, { requestId: 'race', participants: [aliceCode, bobCode] }),
+      write(`${raceRoom}/keys/${aliceCode}`, envelope),
+      write(`${raceRoom}/keys/${bobCode}`, envelope),
+      ...(existingGuard ? [write(guard, { revision: 1 })] : []),
+    ]);
+    const [restoreResult, postResult] = await Promise.all([
+      start(alice.idToken, { sessionId: `restore-race-${i}` }),
+      post(`${firestore}:commit`, { writes: [
+        write(guard, { revision: existingGuard ? 2 : 1 }),
+        write(`${raceRoom}/posts/racing`, livePost),
+      ] }, alice.idToken),
+    ]);
+    assert.notEqual(
+      restoreResult.status === 200, postResult.status === 200,
+      `Restore: ${JSON.stringify(restoreResult)}; post: ${JSON.stringify(postResult)}`,
+    );
+    if (postResult.status === 200) {
+      assert.equal(restoreResult.status, 400, JSON.stringify(restoreResult));
+    } else {
+      assert.equal(postResult.status, 403, JSON.stringify(postResult));
+    }
+  }
+  await commit([
+    write(`${room}/write_guards/posts`, { revision: 1 }),
+    write(`${room}/posts/existing`, livePost),
+  ], alice.idToken);
+  assert.equal((await start(alice.idToken)).status, 400);
+  const absentState = await fetch(`${firestore}/${state}`, {
+    headers: { Authorization: `Bearer ${alice.idToken}` },
+  });
+  assert.equal(absentState.status, 404);
+  await commit([{ delete: `${database}/${room}/posts/existing` }], alice.idToken);
+  const started = await start(alice.idToken);
+  assert.equal(started.status, 200, JSON.stringify(started.data));
+  assert.deepEqual(started.data.result, { reviewVersion: 0 });
   const staged = [write(`${state}/metadata/000000`, metadata)];
   for (let i = 0; i < 105; i++) {
     const id = `post-${String(i).padStart(3, '0')}`;
