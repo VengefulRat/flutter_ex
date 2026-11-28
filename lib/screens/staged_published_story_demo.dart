@@ -16,6 +16,7 @@ import '../services/staged_identity_service.dart';
 import '../services/staged_restore_service.dart';
 import '../services/staged_room_invites.dart';
 import '../services/staged_room_post_writer.dart';
+import 'staged_ooc_chat_dialog.dart';
 import '../widgets/super_editor_box.dart';
 import 'rp_room.dart';
 
@@ -28,6 +29,7 @@ class StagedPublishedStoryDemo extends StatefulWidget {
     required this.account,
     required this.room,
     this.storage,
+    this.openOocChatOnLoad = false,
   });
 
   final FirebaseAuth auth;
@@ -36,6 +38,7 @@ class StagedPublishedStoryDemo extends StatefulWidget {
   final StagedAccount account;
   final StagedRoom room;
   final FlutterSecureStorage? storage;
+  final bool openOocChatOnLoad;
 
   @override
   State<StagedPublishedStoryDemo> createState() =>
@@ -53,6 +56,10 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
   final _editKey = GlobalKey<SuperEditorBoxState>();
   SimpleKeyPair? _unlockedIdentity;
   List<RPPost>? _posts;
+  Map<String, dynamic> _sessionMetadata = const {};
+  List<String> _chapters = const ['Chapter 1'];
+  Map<String, String> _postChapters = {};
+  String _selectedChapter = 'Chapter 1';
   Map<String, String?> _rawRuns = {};
   Map<String, StagedPostVersion> _versions = {};
   RPPost? _editingPost;
@@ -110,6 +117,10 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
       _invalidated = true;
       _unlockedIdentity = null;
       _posts = null;
+      _sessionMetadata = const {};
+      _chapters = const ['Chapter 1'];
+      _postChapters = {};
+      _selectedChapter = 'Chapter 1';
       _rawRuns = {};
       _versions = {};
       _editingPost = null;
@@ -141,6 +152,91 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
     }
   }
 
+  void _installRoomContent(
+    StagedRoomContent content, {
+    required SimpleKeyPair identity,
+  }) {
+    final session = Map<String, dynamic>.from(
+      content.session ?? const <String, dynamic>{},
+    );
+    for (final field in ['title', 'summary', 'genre']) {
+      if (session[field] != null && session[field] is! String) {
+        throw FormatException('Story metadata field $field is invalid.');
+      }
+    }
+
+    final rawChapters = session['chapters'];
+    final chapters = <String>[];
+    if (rawChapters != null) {
+      if (rawChapters is! List ||
+          rawChapters.any(
+            (chapter) => chapter is! String || chapter.trim().isEmpty,
+          )) {
+        throw const FormatException('Story chapter metadata is invalid.');
+      }
+      chapters.addAll(rawChapters.cast<String>());
+      if (chapters.toSet().length != chapters.length) {
+        throw const FormatException('Story chapter metadata has duplicates.');
+      }
+    }
+
+    final postChapters = <String, String>{};
+    final rawPostChapters = session['postChapters'];
+    if (rawPostChapters != null) {
+      if (rawPostChapters is! Map ||
+          rawPostChapters.entries.any(
+            (entry) =>
+                entry.key is! String ||
+                entry.value is! String ||
+                (entry.value as String).trim().isEmpty,
+          )) {
+        throw const FormatException('Story post chapter metadata is invalid.');
+      }
+      postChapters.addAll(rawPostChapters.cast<String, String>());
+    }
+    if (chapters.isEmpty) chapters.add('Chapter 1');
+    final postData = content.posts;
+    for (final post in postData) {
+      final id = post['id'];
+      final postChapter = post['chapter'];
+      if (id is! String ||
+          (postChapter != null && postChapter is! String) ||
+          (postChapter is String && postChapter.trim().isEmpty)) {
+        throw const FormatException('Story post chapter data is invalid.');
+      }
+      final chapter =
+          postChapters[id] ?? (postChapter as String?) ?? chapters.first;
+      if (chapter.trim().isEmpty) {
+        throw const FormatException('Story post chapter data is invalid.');
+      }
+      if (!chapters.contains(chapter)) chapters.add(chapter);
+      postChapters[id] = chapter;
+    }
+
+    final nextPosts = postData
+        .map((post) => RPPost.fromData(post, widget.account.code))
+        .toList();
+    _requireUser();
+    setState(() {
+      _unlockedIdentity = identity;
+      _posts = nextPosts;
+      _sessionMetadata = Map.unmodifiable(session);
+      _chapters = List.unmodifiable(chapters);
+      _postChapters = Map.unmodifiable(postChapters);
+      if (!chapters.contains(_selectedChapter)) {
+        _selectedChapter = chapters.last;
+      }
+      _rawRuns = {
+        for (final post in postData)
+          post['id'] as String: post['contentRuns'] as String?,
+      };
+      _versions = {
+        for (final post in postData)
+          post['id'] as String: post['editVersion'] as StagedPostVersion,
+      };
+    });
+  }
+
   Future<void> _load() async {
     if (_busy || _invalidated) return;
     setState(() {
@@ -159,26 +255,14 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
         throw StateError('The password or PIN is incorrect.');
       }
       _requireUser();
-      final data = await _restore.loadRoomPosts(
+      final data = await _restore.loadRoomContent(
         sessionId: widget.room.id,
         identity: identity,
         includeEditVersions: true,
       );
       _requireUser();
-      setState(() {
-        _unlockedIdentity = identity;
-        _posts = data
-            .map((post) => RPPost.fromData(post, widget.account.code))
-            .toList();
-        _rawRuns = {
-          for (final post in data)
-            post['id'] as String: post['contentRuns'] as String?,
-        };
-        _versions = {
-          for (final post in data)
-            post['id'] as String: post['editVersion'] as StagedPostVersion,
-        };
-      });
+      _installRoomContent(data, identity: identity);
+      if (widget.openOocChatOnLoad) await _openOocChat();
     } on SecretBoxAuthenticationError {
       if (mounted && !_invalidated) {
         setState(() => _error = 'Could not authenticate the encrypted story.');
@@ -268,26 +352,14 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
   }
 
   Future<void> _refreshPosts(SimpleKeyPair identity) async {
-    final data = await _restore.loadRoomPosts(
+    final data = await _restore.loadRoomContent(
       sessionId: widget.room.id,
       identity: identity,
       includeEditVersions: true,
     );
     _requireUser();
-    setState(() {
-      _posts = data
-          .map((post) => RPPost.fromData(post, widget.account.code))
-          .toList();
-      _rawRuns = {
-        for (final post in data)
-          post['id'] as String: post['contentRuns'] as String?,
-      };
-      _versions = {
-        for (final post in data)
-          post['id'] as String: post['editVersion'] as StagedPostVersion,
-      };
-      _needsRefresh = false;
-    });
+    _installRoomContent(data, identity: identity);
+    setState(() => _needsRefresh = false);
   }
 
   Future<void> _refresh() async {
@@ -307,6 +379,71 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
             : 'Story refreshed.';
       });
     }, failureMessage: (error) => 'Could not refresh the story: $error');
+  }
+
+  Future<void> _addChapter() async {
+    final identity = _unlockedIdentity;
+    if (_busy || _invalidated || _needsRefresh || identity == null) return;
+    final controller = TextEditingController();
+    String? enteredName;
+    try {
+      enteredName = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Add chapter'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 80,
+            decoration: const InputDecoration(labelText: 'Chapter name'),
+            onSubmitted: (value) => Navigator.pop(context, value),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const ValueKey('confirm-add-room-chapter'),
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Save chapter'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+    if (enteredName == null || !mounted || _invalidated) return;
+    final name = enteredName.trim();
+    try {
+      StagedRoomPostWriter.validateChapterName(name);
+    } on ArgumentError catch (error) {
+      setState(() => _error = error.message.toString());
+      return;
+    }
+    for (final existing in _chapters) {
+      if (existing.toLowerCase() == name.toLowerCase()) {
+        setState(() {
+          _selectedChapter = existing;
+          _notice = 'That chapter already exists.';
+        });
+        return;
+      }
+    }
+    await _storyAction(() async {
+      final result = await StagedRoomPostWriter(
+        auth: widget.auth,
+        firestore: widget.firestore,
+        account: widget.account,
+        identity: identity,
+      ).addChapter(sessionId: widget.room.id, name: name);
+      await _refreshPosts(identity);
+      setState(() {
+        _selectedChapter = result.name;
+        _notice = result.created ? 'Chapter added.' : 'Chapter already exists.';
+      });
+    }, failureMessage: (error) => 'Could not add chapter: $error');
   }
 
   Future<void> _send() async {
@@ -336,6 +473,7 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
         ).addPost(
           sessionId: widget.room.id,
           content: text,
+          chapter: _selectedChapter,
           contentRuns: runs,
           quotedPostId: _quotedPost?.id,
           quotedContent: _quotedPost == null
@@ -356,6 +494,21 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
       failureMessage: (error) => sent
           ? 'Post sent, but the story could not be refreshed: $error\nRefresh before posting again.'
           : 'Post could not be confirmed: $error\nIt may have been sent; refresh and check before retrying.',
+    );
+  }
+
+  Future<void> _openOocChat() async {
+    final identity = _unlockedIdentity;
+    if (identity == null || _invalidated) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => StagedOocChatDialog(
+        auth: widget.auth,
+        firestore: widget.firestore,
+        account: widget.account,
+        identity: identity,
+        sessionId: widget.room.id,
+      ),
     );
   }
 
@@ -656,13 +809,27 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
   @override
   Widget build(BuildContext context) {
     final posts = _posts;
+    final visiblePosts = posts
+        ?.where((post) => _postChapters[post.id] == _selectedChapter)
+        .toList();
     return PopScope(
       canPop: !_busy && !_hasDraft && _editingPost == null,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _confirmDiscard();
       },
       child: Scaffold(
-        appBar: AppBar(title: const Text('Demo room')),
+        appBar: AppBar(
+          title: const Text('Demo room'),
+          actions: [
+            if (_unlockedIdentity != null && !_invalidated)
+              IconButton(
+                key: const ValueKey('open-staged-ooc'),
+                tooltip: 'OOC chat',
+                onPressed: _openOocChat,
+                icon: const Icon(Icons.chat_bubble_outline),
+              ),
+          ],
+        ),
         body: SafeArea(
           child: Center(
             child: ConstrainedBox(
@@ -672,10 +839,10 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
                   Expanded(
                     child: ListView.builder(
                       padding: const EdgeInsets.all(24),
-                      itemCount: 1 + (posts?.length ?? 0),
+                      itemCount: 1 + (visiblePosts?.length ?? 0),
                       itemBuilder: (context, index) {
                         if (index > 0) {
-                          final post = posts![index - 1];
+                          final post = visiblePosts![index - 1];
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
@@ -773,9 +940,62 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
                                 ),
                               ),
                             if (posts != null) ...[
+                              if (_sessionMetadata['title']
+                                  case final String title)
+                                Text(
+                                  title,
+                                  style: Theme.of(context).textTheme.titleLarge,
+                                ),
+                              if (_sessionMetadata['genre']
+                                  case final String genre)
+                                Text('Genre: $genre'),
+                              if (_sessionMetadata['summary']
+                                  case final String summary)
+                                Text(summary),
+                              const SizedBox(height: 8),
+                              SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: [
+                                    for (final chapter in _chapters)
+                                      Padding(
+                                        padding: const EdgeInsets.only(
+                                          right: 8,
+                                        ),
+                                        child: ChoiceChip(
+                                          label: Text(chapter),
+                                          selected: chapter == _selectedChapter,
+                                          onSelected: _busy || _needsRefresh
+                                              ? null
+                                              : (selected) {
+                                                  if (selected) {
+                                                    setState(() {
+                                                      _selectedChapter =
+                                                          chapter;
+                                                    });
+                                                  }
+                                                },
+                                        ),
+                                      ),
+                                    OutlinedButton.icon(
+                                      key: const ValueKey('add-room-chapter'),
+                                      onPressed: _busy || _needsRefresh
+                                          ? null
+                                          : _addChapter,
+                                      icon: const Icon(Icons.add),
+                                      label: const Text('Add chapter'),
+                                    ),
+                                  ],
+                                ),
+                              ),
                               Text('Posts: ${posts.length}'),
+                              Text(
+                                'Posts in $_selectedChapter: ${visiblePosts!.length}',
+                              ),
                               if (posts.isEmpty)
                                 const Text('This room has no posts yet.'),
+                              if (posts.isNotEmpty && visiblePosts.isEmpty)
+                                const Text('No posts in this chapter yet.'),
                             ],
                           ],
                         );

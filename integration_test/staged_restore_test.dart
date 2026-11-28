@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:cryptography/cryptography.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:file_selector/file_selector.dart';
@@ -14,11 +16,14 @@ import 'package:lore/services/rp_story_import.dart';
 import 'package:lore/services/staged_account_service.dart';
 import 'package:lore/services/staged_device_unlock.dart';
 import 'package:lore/services/staged_identity_service.dart';
+import 'package:lore/services/staged_notification_service.dart';
 import 'package:lore/services/staged_restore_service.dart';
 import 'package:lore/services/staged_room_invites.dart';
+import 'package:lore/services/staged_room_ooc_service.dart';
 import 'package:lore/services/staged_room_post_writer.dart';
 import 'package:lore/screens/staged_account_demo.dart';
 import 'package:lore/screens/login_screen.dart';
+import 'package:lore/screens/staged_ooc_chat_dialog.dart';
 import 'package:lore/screens/staged_published_story_demo.dart';
 import 'package:lore/screens/staged_room_invites_demo.dart';
 import 'package:lore/screens/staged_story_import_demo.dart';
@@ -44,9 +49,9 @@ void main() {
     auth = FirebaseAuth.instanceFor(app: app);
     firestore = FirebaseFirestore.instanceFor(app: app);
     functions = FirebaseFunctions.instanceFor(app: app);
-    await auth.useAuthEmulator('127.0.0.1', 18765);
-    firestore.useFirestoreEmulator('127.0.0.1', 18764);
-    functions.useFunctionsEmulator('127.0.0.1', 18766);
+    await auth.useAuthEmulator('10.0.2.2', 18765);
+    firestore.useFirestoreEmulator('10.0.2.2', 18764);
+    functions.useFunctionsEmulator('10.0.2.2', 18766);
     await auth.signOut();
   });
   setUp(() async {
@@ -160,6 +165,22 @@ void main() {
     );
     final device = StagedDeviceUnlock(auth: auth, firestore: firestore);
     await device.enable(identity: aliceKey, pin: '123456');
+    final aliceNotificationService = StagedNotificationService(
+      auth: auth,
+      firestore: firestore,
+      accountUid: alice.uid,
+    );
+    for (var attempt = 0; attempt < 3; attempt++) {
+      await expectLater(
+        device.unlock(pin: '000000'),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+    }
+    final securityWarnings = await aliceNotificationService.notifications();
+    expect(securityWarnings, hasLength(1));
+    expect(securityWarnings.single.type, 'security_warning');
+    expect(securityWarnings.single.title, stagedSecurityWarningTitle);
+    await aliceNotificationService.delete(securityWarnings.single.id);
     final deviceKey = await device.unlock(pin: '123456');
     expect(
       (await deviceKey.extractPublicKey()).bytes,
@@ -223,6 +244,14 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     final outgoing = await aliceInvites.invitations();
     expect(outgoing, hasLength(1));
+    expect(
+      await StagedNotificationService(
+        auth: auth,
+        firestore: firestore,
+        accountUid: alice.uid,
+      ).notifications(),
+      isEmpty,
+    );
     await expectLater(
       aliceInvites.respond(outgoing.single.id, accept: true),
       throwsStateError,
@@ -238,8 +267,17 @@ void main() {
       firestore: firestore,
       accountUid: bob.uid,
     );
+    final bobNotifications = StagedNotificationService(
+      auth: auth,
+      firestore: firestore,
+      accountUid: bob.uid,
+    );
     final incoming = await bobInvites.invitations();
     expect(incoming.single.id, outgoing.single.id);
+    final incomingNotifications = await bobNotifications.notifications();
+    expect(incomingNotifications, hasLength(1));
+    expect(incomingNotifications.single.id, incoming.single.id);
+    expect(incomingNotifications.single.isRead, isFalse);
     await tester.pumpWidget(
       MaterialApp(
         home: StagedRoomInvitesDemo(
@@ -251,6 +289,15 @@ void main() {
       ),
     );
     await waitFor('Accept');
+    expect(find.text(stagedInviteNotificationTitle), findsOneWidget);
+    await tester.ensureVisible(find.text('Mark all read'));
+    await tester.tap(find.text('Mark all read'));
+    await waitFor('Read');
+    expect((await bobNotifications.notifications()).single.isRead, isTrue);
+    await tester.ensureVisible(find.text('Delete notification'));
+    await tester.tap(find.text('Delete notification'));
+    await waitFor('No notifications yet.');
+    expect(await bobNotifications.notifications(), isEmpty);
     await tester.ensureVisible(find.text('Accept'));
     await tester.tap(find.text('Accept'));
     await waitFor('Room created.');
@@ -259,6 +306,73 @@ void main() {
     expect(rooms, hasLength(1));
     expect(rooms.single.participants.toSet(), {alice.code, bob.code});
     final roomId = rooms.single.id;
+    await tester.pumpWidget(const SizedBox.shrink());
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-alice@example.invalid',
+      password: 'emulator-password',
+    );
+    final aliceNotifications = await StagedNotificationService(
+      auth: auth,
+      firestore: firestore,
+      accountUid: alice.uid,
+    ).notifications();
+    expect(aliceNotifications, hasLength(1));
+    expect(aliceNotifications.single.type, 'accepted');
+    expect(aliceNotifications.single.requestId, incoming.single.id);
+    expect(aliceNotifications.single.sessionId, roomId);
+    expect(
+      aliceNotifications.single.title,
+      stagedInviteAcceptedNotificationTitle,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedRoomInvitesDemo(
+          auth: auth,
+          firestore: firestore,
+          functions: functions,
+          account: alice,
+        ),
+      ),
+    );
+    await waitFor(stagedInviteAcceptedNotificationTitle);
+    await tester.ensureVisible(find.text('Open room'));
+    await tester.tap(find.text('Open room'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<StagedPublishedStoryDemo>(
+            find.byType(StagedPublishedStoryDemo),
+          )
+          .room
+          .id,
+      roomId,
+    );
+    expect(
+      (await StagedNotificationService(
+        auth: auth,
+        firestore: firestore,
+        accountUid: alice.uid,
+      ).notifications()).single.isRead,
+      isTrue,
+    );
+    Navigator.of(tester.element(find.byType(StagedPublishedStoryDemo))).pop();
+    await tester.pumpAndSettle();
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-bob@example.invalid',
+      password: 'emulator-password',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedRoomInvitesDemo(
+          auth: auth,
+          firestore: firestore,
+          functions: functions,
+          account: bob,
+        ),
+      ),
+    );
     final room = firestore.collection('sessions_v2').doc(roomId);
     await waitFor('Open demo room');
     await tester.ensureVisible(find.text('Open demo room'));
@@ -487,7 +601,11 @@ void main() {
       sessionId: 'old-room',
       exportedAt: DateTime.utc(2026),
       session: {
-        'chapters': ['Chapter 1'],
+        'title': 'Imported demo story',
+        'summary': 'A restored story for testing.',
+        'genre': 'Fantasy',
+        'chapters': ['Prelude', 'Chapter 1'],
+        'postChapters': {'post-alice': 'Prelude', 'post': 'Chapter 1'},
       },
       posts: [
         StoryPost('post-alice', {
@@ -834,6 +952,132 @@ void main() {
       quotedContent: 'The beginning',
       quotedAuthor: 'Alice',
     );
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-alice@example.invalid',
+      password: 'emulator-password',
+    );
+    final postNotifications = await StagedNotificationService(
+      auth: auth,
+      firestore: firestore,
+      accountUid: alice.uid,
+    ).notifications();
+    final postNotification = postNotifications.singleWhere(
+      (notification) =>
+          notification.type == 'rp_post' && notification.requestId == newPostId,
+    );
+    expect(postNotification.sessionId, roomId);
+    expect(postNotification.title, stagedRoomPostNotificationTitle);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedRoomInvitesDemo(
+          auth: auth,
+          firestore: firestore,
+          functions: functions,
+          account: alice,
+        ),
+      ),
+    );
+    await waitFor(stagedRoomPostNotificationTitle);
+    await tester.ensureVisible(find.text('Open room'));
+    await tester.tap(find.text('Open room'));
+    await tester.pumpAndSettle();
+    final openedRoomDemo = tester.widget<StagedPublishedStoryDemo>(
+      find.byType(StagedPublishedStoryDemo),
+    );
+    expect(openedRoomDemo.room.id, roomId);
+    expect(
+      (await StagedNotificationService(
+            auth: auth,
+            firestore: firestore,
+            accountUid: alice.uid,
+          ).notifications())
+          .singleWhere(
+            (notification) =>
+                notification.type == 'rp_post' &&
+                notification.requestId == newPostId,
+          )
+          .isRead,
+      isTrue,
+    );
+    Navigator.of(tester.element(find.byType(StagedPublishedStoryDemo))).pop();
+    await tester.pumpAndSettle();
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-bob@example.invalid',
+      password: 'emulator-password',
+    );
+    final bobOoc = StagedRoomOocService(
+      auth: auth,
+      firestore: firestore,
+      account: bob,
+      identity: bobKey,
+      sessionId: roomId,
+    );
+    final oocMessageId = await bobOoc.sendMessage('Ready to pause?');
+    final encryptedOoc = await room.collection('ooc').doc(oocMessageId).get();
+    expect(encryptedOoc.data()?['content'], isNot('Ready to pause?'));
+    expect(encryptedOoc.data()?['encrypted'], isTrue);
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-alice@example.invalid',
+      password: 'emulator-password',
+    );
+    final aliceOoc = StagedRoomOocService(
+      auth: auth,
+      firestore: firestore,
+      account: alice,
+      identity: aliceKey,
+      sessionId: roomId,
+    );
+    final oocMessages = await aliceOoc.messages().first;
+    expect(
+      oocMessages.singleWhere((message) => message.id == oocMessageId).content,
+      'Ready to pause?',
+    );
+    final oocNotification =
+        (await StagedNotificationService(
+          auth: auth,
+          firestore: firestore,
+          accountUid: alice.uid,
+        ).notifications()).singleWhere(
+          (notification) =>
+              notification.type == 'ooc_message' &&
+              notification.requestId == oocMessageId,
+        );
+    expect(oocNotification.sessionId, roomId);
+    unawaited(
+      showDialog<void>(
+        context: tester.element(find.byType(StagedRoomInvitesDemo)),
+        builder: (_) => StagedOocChatDialog(
+          auth: auth,
+          firestore: firestore,
+          account: alice,
+          identity: aliceKey,
+          sessionId: roomId,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await waitFor('Ready to pause?');
+    await tester.enterText(
+      find.byKey(const ValueKey('staged-ooc-input')),
+      'Got it.',
+    );
+    await tester.tap(find.byKey(const ValueKey('send-staged-ooc')));
+    await waitFor('Got it.');
+    final oocDocuments = await room.collection('ooc').get();
+    expect(
+      oocDocuments.docs.any((doc) => doc.data()['content'] == 'Got it.'),
+      isFalse,
+    );
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await auth.signOut();
+    await accounts.signIn(
+      email: 'android-bob@example.invalid',
+      password: 'emulator-password',
+    );
     final encryptedPost = await room.collection('posts').doc(newPostId).get();
     expect(encryptedPost.data()?['content'], isNot('New encrypted post'));
     var postsWithNew = await restore.loadPublishedPosts(
@@ -950,8 +1194,38 @@ void main() {
     await tester.ensureVisible(find.text('Open room'));
     await tester.tap(find.text('Open room'));
     await waitFor('Posts: 2');
-    expect(find.text('The beginning'), findsOneWidget);
+    expect(find.text('Imported demo story'), findsOneWidget);
+    expect(find.text('A restored story for testing.'), findsOneWidget);
+    expect(find.text('Genre: Fantasy'), findsOneWidget);
+    expect(find.text('The beginning'), findsNothing);
     expect(find.text('Story', findRichText: true), findsOneWidget);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Prelude'));
+    await tester.pumpAndSettle();
+    expect(find.text('The beginning'), findsOneWidget);
+    expect(find.text('Story', findRichText: true), findsNothing);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Chapter 1'));
+    await tester.pumpAndSettle();
+    final addChapterButton = find.byKey(const ValueKey('add-room-chapter'));
+    await tester.ensureVisible(addChapterButton);
+    await tester.tap(addChapterButton);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Chapter name'),
+      'Chapter 2',
+    );
+    await tester.tap(find.text('Save chapter'));
+    await waitFor('Chapter added.');
+    expect(
+      (await room.collection('room_chapters').doc('chapter 2').get())
+          .data()?['name'],
+      'Chapter 2',
+    );
+    final chapterTwo = find.widgetWithText(ChoiceChip, 'Chapter 2');
+    await tester.ensureVisible(chapterTwo);
+    expect(tester.widget<ChoiceChip>(chapterTwo).selected, isTrue);
+    final chapterOne = find.widgetWithText(ChoiceChip, 'Chapter 1');
+    await tester.ensureVisible(chapterOne);
+    await tester.tap(chapterOne);
+    await tester.pumpAndSettle();
 
     final editor = tester.state<SuperEditorBoxState>(
       find.byType(SuperEditorBox),
@@ -990,6 +1264,7 @@ void main() {
       (doc) => doc.id != 'post' && doc.id != 'post-alice',
     );
     expect(editorPost.data()['encrypted'], isTrue);
+    expect(editorPost.data()['chapter'], 'Chapter 1');
     expect(editorPost.data()['content'], isNot('A new editor post'));
     expect(editorPost.data()['contentRuns'], isNot(jsonEncode(expectedRuns)));
     final refreshed = await restore.loadPublishedPosts(

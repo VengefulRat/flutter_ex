@@ -13,7 +13,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lore/screens/rp_room.dart';
 import 'package:lore/services/rp_story_export.dart';
 import 'package:lore/services/rp_story_import.dart';
+import 'package:lore/services/staged_account_service.dart';
 import 'package:lore/services/staged_restore_service.dart';
+import 'package:lore/services/staged_room_post_writer.dart';
 import 'package:lore/services/staged_story_publish.dart';
 import 'package:lore/services/staged_story_review.dart';
 import 'package:lore/services/staged_story_upload.dart';
@@ -1097,7 +1099,11 @@ void main() {
       sessionId: 'old-room',
       exportedAt: DateTime.utc(2026),
       session: {
+        'title': 'Imported story',
+        'summary': 'A restored story.',
+        'genre': 'Fantasy',
         'chapters': ['Chapter 1'],
+        'postChapters': {'post': 'Chapter 1'},
       },
       posts: [
         StoryPost('post', {
@@ -1172,6 +1178,81 @@ void main() {
       await restore.loadRoomPosts(sessionId: 'room', identity: bob),
       bobPosts,
     );
+    final roomContent = await restore.loadRoomContent(
+      sessionId: 'room',
+      identity: bob,
+    );
+    expect(roomContent.posts, bobPosts);
+    expect(roomContent.session?['title'], 'Imported story');
+    expect(roomContent.session?['chapters'], ['Chapter 1']);
+    expect(roomContent.session?['postChapters'], {'post': 'Chapter 1'});
+    expect(
+      () => roomContent.session!['chapters'] = <String>[],
+      throwsUnsupportedError,
+    );
+    expect(
+      () => (roomContent.session!['chapters'] as List).clear(),
+      throwsUnsupportedError,
+    );
+
+    final metadataPath = 'sessions_v2/room/story_metadata/000000';
+    final savedMetadata = firestore.documents.remove(metadataPath)!;
+    expect(
+      await restore.loadRoomPosts(sessionId: 'room', identity: bob),
+      bobPosts,
+    );
+    await expectLater(
+      restore.loadRoomContent(sessionId: 'room', identity: bob),
+      throwsStateError,
+    );
+    firestore.documents[metadataPath] = savedMetadata;
+    firestore.beforeQuery = (path) {
+      if (path == 'sessions_v2/room/story_metadata') {
+        firestore.documents[statePath]!['reviewVersion'] = 2;
+        firestore.documents[statePath]!['decisionVersion'] = 2;
+      }
+    };
+    await expectLater(
+      restore.loadRoomContent(sessionId: 'room', identity: bob),
+      throwsStateError,
+    );
+    firestore.beforeQuery = null;
+    firestore.documents[statePath]!['reviewVersion'] = 1;
+    firestore.documents[statePath]!['decisionVersion'] = 1;
+    final chapterWriter = StagedRoomPostWriter(
+      auth: auth,
+      firestore: firestore,
+      account: const StagedAccount(uid: 'bob-uid', code: 'bob', name: 'Bob'),
+      identity: bob,
+    );
+    expect(
+      await chapterWriter.addChapter(sessionId: 'room', name: 'Chapter 2'),
+      (name: 'Chapter 2', created: true),
+    );
+    expect(
+      await chapterWriter.addChapter(sessionId: 'room', name: 'chapter 2'),
+      (name: 'Chapter 2', created: false),
+    );
+    await expectLater(
+      chapterWriter.addChapter(sessionId: 'room', name: 'Bad/name'),
+      throwsArgumentError,
+    );
+    final roomWithNewChapter = await restore.loadRoomContent(
+      sessionId: 'room',
+      identity: bob,
+    );
+    expect(roomWithNewChapter.session?['chapters'], ['Chapter 1', 'Chapter 2']);
+    firestore.documents[statePath]!['status'] = 'review';
+    await expectLater(
+      chapterWriter.addChapter(sessionId: 'room', name: 'Locked'),
+      throwsStateError,
+    );
+    expect(
+      firestore.documents['sessions_v2/room/room_chapters/locked'],
+      isNull,
+    );
+    firestore.documents[statePath]!['status'] = 'completed';
+
     firestore.documents[statePath]!['status'] = 'rejected';
     expect(
       await restore.loadRoomPosts(sessionId: 'room', identity: bob),

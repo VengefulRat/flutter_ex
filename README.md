@@ -19,7 +19,7 @@ samples, guidance on mobile development, and a full API reference.
 ## Migration emulator tests
 
 The migration services and rules are incomplete and are not connected to the
-production app. Do not deploy the rules or function under `test/firestore`.
+production app. Do not deploy the rules, indexes or function under `test/firestore`.
 The function is intentionally restricted to the local demo emulators.
 The test rules bind identity creation to its public profile and prevent
 client-side deletion or public-key replacement. They validate envelope
@@ -39,9 +39,9 @@ node --test functions/finalize_restore_test.js functions/start_restore_test.js
 
 For the Android integration test, start the Auth, Firestore and Functions
 emulators with the same project and config, then run
-`flutter test integration_test/staged_restore_test.dart -d <android-device>`.
-Use an Android emulator: the test connects to the host's local Firebase
-emulators. Its debug-only network configuration permits HTTP to `10.0.2.2`.
+`flutter drive --driver=test_driver/integration_test.dart --target=integration_test/staged_restore_test.dart -d <android-emulator>`
+from the repository root. Use an Android emulator: the test connects to the
+host's local Firebase emulators at `10.0.2.2`.
 
 The standalone account demo can be launched with
 `flutter run -t lib/migration_demo.dart -d <android-emulator>`, while the local
@@ -79,16 +79,30 @@ their own posts and quote either participant's posts; quoted text is encrypted
 with the reply. An unsent new-post draft is preserved while editing. Demo
 edits use a transaction to detect changes or deletion since the post was read.
 On a conflict, refresh and copy the unsaved edit before cancelling it and
-starting again. Drafts and unsaved edits are not saved after leaving the view. Import a
-backup only into an empty room: the emulator-only backend refuses to start an
-upload if the room contains posts. If an upload is interrupted, its importer can
-refresh its status and cancel it to reopen the room.
+starting again. Restored title, summary and genre are displayed, imported
+chapters filter the posts, and new posts are assigned to the selected chapter.
+New chapters are stored as append-only, participant-only room records, separate
+from the immutable imported metadata. Drafts and unsaved edits are not saved
+after leaving the view. Import a backup only into an empty room: the
+emulator-only backend refuses to start an upload if the room contains posts. If
+an upload is interrupted, its importer can refresh its status and cancel it to
+reopen the room.
+The demo home also shows invitation, acceptance and new-post notifications;
+only the recipient can read, mark them as read, or delete them. New-post alerts
+contain no story text; tapping an acceptance or new-post alert marks it read and
+opens its linked room. Repeated device-PIN failures create a self-only security
+warning at 3, 5 and 10 attempts within an hour. Other notification types and
+push routing are still unmigrated.
+The isolated room demo also supports encrypted OOC messages and recipient-only
+OOC notifications; opening an OOC alert opens the room and chat after unlock.
+OOC history currently uses a full live query. Pagination and local delivery
+optimization are deferred until feature work is complete.
 The full room screen is not yet connected to the new service; it still uses the
 legacy schema.
 The existing room editor now uses a post-writer interface. An encrypted writer
-for the demo schema exists, but is not yet selected by the full room screen;
-room metadata, notifications, and the remaining room features still need to be
-migrated before that switch is safe.
+for the demo schema exists, but is not yet selected by the full room screen.
+The remaining room metadata and features still need to be migrated before that
+switch is safe.
 
 Finalization compares the approved encrypted staged and published documents;
 it cannot establish that the importer included everything in the original

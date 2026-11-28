@@ -9,6 +9,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'key_recovery.dart';
 import 'staged_account_service.dart';
 import 'staged_identity_keys.dart';
+import 'staged_notification_service.dart';
 
 /// Demo-project-only PIN unlock using a device-protected random secret.
 class StagedDeviceUnlock {
@@ -29,6 +30,8 @@ class StagedDeviceUnlock {
   final FirebaseFirestore _firestore;
   final StagedAccountService _accounts;
   final FlutterSecureStorage _storage;
+  static const _failedAttemptWindow = Duration(hours: 1);
+  static const _warningAttemptCounts = {3, 5, 10};
 
   String _currentUid() {
     if (kIsWeb) {
@@ -42,6 +45,46 @@ class StagedDeviceUnlock {
   }
 
   String _storageKey(String uid) => 'lore_v2_device_unlock_$uid';
+
+  String _failedAttemptsStorageKey(String uid) =>
+      'lore_v2_device_unlock_attempts_$uid';
+
+  Future<void> _recordFailedAttempt(String uid) async {
+    if (_currentUid() != uid) {
+      throw StateError('The signed-in account changed.');
+    }
+    final key = _failedAttemptsStorageKey(uid);
+    final stored = await _storage.read(key: key);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var attempts = 0;
+    if (stored != null) {
+      final data = jsonDecode(stored);
+      if (data is! Map<String, dynamic> ||
+          data.length != 2 ||
+          data['attempts'] is! int ||
+          data['lastAttemptAt'] is! int ||
+          (data['attempts'] as int) < 0 ||
+          (data['lastAttemptAt'] as int) < 0) {
+        throw const FormatException('Invalid device unlock attempt data.');
+      }
+      if (now - (data['lastAttemptAt'] as int) <
+          _failedAttemptWindow.inMilliseconds) {
+        attempts = data['attempts'] as int;
+      }
+    }
+    attempts++;
+    await _storage.write(
+      key: key,
+      value: jsonEncode({'attempts': attempts, 'lastAttemptAt': now}),
+    );
+    if (_warningAttemptCounts.contains(attempts)) {
+      await StagedNotificationService(
+        auth: _auth,
+        firestore: _firestore,
+        accountUid: uid,
+      ).addSecurityWarning();
+    }
+  }
 
   /// Stores no raw private key, account password or PIN.
   Future<void> enable({
@@ -102,16 +145,23 @@ class StagedDeviceUnlock {
         data['envelope'] is! Map<String, dynamic>) {
       throw const FormatException('Invalid device unlock data.');
     }
-    final identity = await unlockStagedIdentityWithCredentials(
-      uid: uid,
-      publicKey: data['publicKey'] as String,
-      pin: pin,
-      password: data['deviceSecret'] as String,
-      envelope: data['envelope'] as Map<String, dynamic>,
-    );
+    final SimpleKeyPair identity;
+    try {
+      identity = await unlockStagedIdentityWithCredentials(
+        uid: uid,
+        publicKey: data['publicKey'] as String,
+        pin: pin,
+        password: data['deviceSecret'] as String,
+        envelope: data['envelope'] as Map<String, dynamic>,
+      );
+    } on SecretBoxAuthenticationError {
+      await _recordFailedAttempt(uid);
+      rethrow;
+    }
     if (_currentUid() != uid) {
       throw StateError('The signed-in account changed.');
     }
+    await _storage.delete(key: _failedAttemptsStorageKey(uid));
     return identity;
   }
 

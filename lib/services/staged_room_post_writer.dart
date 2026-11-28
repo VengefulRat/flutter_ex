@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'room_post_writer.dart';
 import 'room_story_cipher.dart';
 import 'staged_account_service.dart';
+import 'staged_notification_service.dart';
 import 'staged_room_key_service.dart';
 
 class StagedPostVersion {
@@ -47,6 +48,23 @@ class StagedRoomPostWriter implements RoomPostWriter {
   final StagedRoomKeyService _keys;
   final _cipher = RoomStoryCipher();
   static final _idPattern = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
+  static final _codePattern = RegExp(
+    r'^LR-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$',
+  );
+  static final _chapterNamePattern = RegExp(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,78}[A-Za-z0-9._-])?$',
+  );
+
+  static String validateChapterName(String name) {
+    if (name != name.trim() || !_chapterNamePattern.hasMatch(name)) {
+      throw ArgumentError.value(
+        name,
+        'name',
+        'Chapter names must be 1-80 letters, numbers, spaces, dots, _ or -.',
+      );
+    }
+    return name;
+  }
 
   void _requireUser() {
     final user = _auth.currentUser;
@@ -82,6 +100,60 @@ class StagedRoomPostWriter implements RoomPostWriter {
         .doc(sessionId)
         .collection('posts')
         .doc(postId);
+  }
+
+  Future<({String name, bool created})> addChapter({
+    required String sessionId,
+    required String name,
+  }) async {
+    if (!_idPattern.hasMatch(sessionId)) {
+      throw ArgumentError.value(sessionId, 'sessionId', 'Invalid room ID.');
+    }
+    validateChapterName(name);
+    await _key(sessionId, create: false);
+    final room = _firestore.collection('sessions_v2').doc(sessionId);
+    final state = room.collection('restore').doc('state');
+    final chapter = room.collection('room_chapters').doc(name.toLowerCase());
+    final result = await _firestore
+        .runTransaction<({String? error, String? name, bool created})>((
+          transaction,
+        ) async {
+          final restore = await transaction.get(state);
+          if (restore.exists &&
+              ![
+                'completed',
+                'rejected',
+                'cancelled',
+              ].contains(restore.data()?['status'])) {
+            return (
+              error: 'The room is locked for a story restore.',
+              name: null,
+              created: false,
+            );
+          }
+          final existing = await transaction.get(chapter);
+          if (existing.exists) {
+            final savedName = existing.data()?['name'];
+            if (savedName is! String ||
+                savedName.toLowerCase() != name.toLowerCase()) {
+              return (
+                error: 'The room chapter metadata is invalid.',
+                name: null,
+                created: false,
+              );
+            }
+            return (error: null, name: savedName, created: false);
+          }
+          transaction.set(chapter, {'name': name});
+          return (error: null, name: name, created: true);
+        });
+    if (result.error != null) throw StateError(result.error!);
+    final savedName = result.name;
+    if (savedName == null) {
+      throw StateError('The room chapter could not be saved.');
+    }
+    _requireUser();
+    return (name: savedName, created: result.created);
   }
 
   @override
@@ -131,11 +203,30 @@ class StagedRoomPostWriter implements RoomPostWriter {
       'edited': false,
       'revision': 0,
     };
-    final state = post.parent.parent!.collection('restore').doc('state');
-    final guard = post.parent.parent!.collection('write_guards').doc('posts');
+    final room = post.parent.parent!;
+    final state = room.collection('restore').doc('state');
+    final guard = room.collection('write_guards').doc('posts');
+    final notification = _firestore.collection('notifications_v2').doc();
     final error = await _firestore.runTransaction<StateError?>((
       transaction,
     ) async {
+      final roomSnapshot = await transaction.get(room);
+      final rawParticipants = roomSnapshot.data()?['participants'];
+      if (!roomSnapshot.exists ||
+          rawParticipants is! List ||
+          rawParticipants.length != 2 ||
+          rawParticipants.any(
+            (value) => value is! String || !_codePattern.hasMatch(value),
+          )) {
+        return StateError('The room has invalid participants.');
+      }
+      final participants = rawParticipants.cast<String>().toSet();
+      if (participants.length != 2 || !participants.contains(_account.code)) {
+        return StateError('The signed-in account is not a room participant.');
+      }
+      final recipientCode = participants.firstWhere(
+        (code) => code != _account.code,
+      );
       final restore = await transaction.get(state);
       final guardSnapshot = await transaction.get(guard);
       if (restore.exists &&
@@ -155,6 +246,16 @@ class StagedRoomPostWriter implements RoomPostWriter {
         'revision': guardSnapshot.exists ? (revision as int) + 1 : 1,
       });
       transaction.set(post, data);
+      transaction.set(notification, {
+        'toCode': recipientCode,
+        'requestId': post.id,
+        'sessionId': sessionId,
+        'type': 'rp_post',
+        'title': stagedRoomPostNotificationTitle,
+        'subtitle': stagedRoomPostNotificationSubtitle,
+        'read': false,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
       return null;
     });
     if (error != null) throw error;

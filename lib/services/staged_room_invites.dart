@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
 import 'staged_account_service.dart';
+import 'staged_notification_service.dart';
 
 class StagedRoomInvite {
   const StagedRoomInvite({
@@ -161,11 +162,27 @@ class StagedRoomInvites {
       throw ArgumentError('Enter the other participant’s valid account code.');
     }
     _requireUser();
-    await _firestore.collection('interests_v2').doc().set({
+    final request = _firestore.collection('interests_v2').doc();
+    final notification = _firestore
+        .collection('notifications_v2')
+        .doc(request.id);
+    final batch = _firestore.batch();
+    batch.set(request, {
       'fromCode': account.code,
       'toCode': code,
       'status': 'pending',
     });
+    batch.set(notification, {
+      'toCode': code,
+      'requestId': request.id,
+      'sessionId': null,
+      'type': 'interest',
+      'title': stagedInviteNotificationTitle,
+      'subtitle': stagedInviteNotificationSubtitle,
+      'read': false,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    await batch.commit();
     _requireUser();
   }
 
@@ -177,6 +194,9 @@ class StagedRoomInvites {
     final account = await _account();
     final request = _firestore.collection('interests_v2').doc(invitationId);
     final newRoom = _firestore.collection('sessions_v2').doc();
+    final acceptedNotification = _firestore
+        .collection('notifications_v2')
+        .doc();
     _requireUser();
     // Return validation errors before writing; FlutterFire can double-complete
     // the transaction future when a callback throws on Android.
@@ -226,6 +246,16 @@ class StagedRoomInvites {
         transaction.set(newRoom, {
           'requestId': invitationId,
           'participants': [invite.fromCode, invite.toCode],
+        });
+        transaction.set(acceptedNotification, {
+          'toCode': invite.fromCode,
+          'requestId': invitationId,
+          'sessionId': newRoom.id,
+          'type': 'accepted',
+          'title': stagedInviteAcceptedNotificationTitle,
+          'subtitle': stagedInviteAcceptedNotificationSubtitle,
+          'read': false,
+          'createdAt': FieldValue.serverTimestamp(),
         });
       } else {
         transaction.update(request, {'status': 'declined'});

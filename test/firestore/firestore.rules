@@ -42,6 +42,18 @@ service cloud.firestore {
       return /databases/$(database)/documents/sessions_v2/$(id);
     }
 
+    function sessionPost(id, postId) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/posts/$(postId);
+    }
+
+    function sessionOoc(id, messageId) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/ooc/$(messageId);
+    }
+
+    function notification(id) {
+      return /databases/$(database)/documents/notifications_v2/$(id);
+    }
+
     function restore(id) {
       return /databases/$(database)/documents/sessions_v2/$(id)/restore/state;
     }
@@ -217,6 +229,132 @@ service cloud.firestore {
         );
     }
 
+    match /notifications_v2/{notificationId} {
+        allow read: if registeredUser() &&
+          resource.data.toCode == userCode();
+        allow create: if registeredUser() &&
+          validId(notificationId) &&
+          request.resource.data.keys().hasOnly([
+            'toCode', 'requestId', 'sessionId', 'type', 'title', 'subtitle',
+            'read', 'createdAt'
+          ]) &&
+          request.resource.data.keys().hasAll([
+            'toCode', 'requestId', 'sessionId', 'type', 'title', 'subtitle',
+            'read', 'createdAt'
+          ]) &&
+          request.resource.data.toCode is string &&
+          validCode(request.resource.data.toCode) &&
+          validId(request.resource.data.requestId) &&
+          (request.resource.data.sessionId == null ||
+            validId(request.resource.data.sessionId)) &&
+          request.resource.data.read == false &&
+          request.resource.data.createdAt is timestamp &&
+          (
+            (
+              request.resource.data.type == 'interest' &&
+              notificationId == request.resource.data.requestId &&
+              request.resource.data.sessionId == null &&
+              request.resource.data.toCode != userCode() &&
+              !exists(interest(notificationId)) &&
+              request.resource.data.title == 'New room invitation' &&
+              request.resource.data.subtitle == 'You have received a room invitation.' &&
+              getAfter(interest(notificationId)).data.fromCode == userCode() &&
+              getAfter(interest(notificationId)).data.toCode == request.resource.data.toCode &&
+              getAfter(interest(notificationId)).data.status == 'pending'
+            ) ||
+            (
+              request.resource.data.type == 'accepted' &&
+              notificationId != request.resource.data.requestId &&
+              request.resource.data.toCode != userCode() &&
+              request.resource.data.sessionId ==
+                getAfter(interest(request.resource.data.requestId)).data.sessionId &&
+              request.resource.data.title == 'Invitation accepted' &&
+              request.resource.data.subtitle == 'Your room invitation was accepted.' &&
+              get(interest(request.resource.data.requestId)).data.status == 'pending' &&
+              get(interest(request.resource.data.requestId)).data.toCode == userCode() &&
+              getAfter(interest(request.resource.data.requestId)).data.status == 'accepted' &&
+              getAfter(interest(request.resource.data.requestId)).data.toCode == userCode() &&
+              request.resource.data.toCode ==
+                get(interest(request.resource.data.requestId)).data.fromCode &&
+              validId(getAfter(interest(request.resource.data.requestId)).data.sessionId) &&
+              getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.requestId == request.resource.data.requestId &&
+              getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.participants.size() == 2 &&
+              userCode() in getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.participants &&
+              request.resource.data.toCode in getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.participants
+            ) ||
+            (
+              request.resource.data.type == 'rp_post' &&
+              request.resource.data.toCode != userCode() &&
+              request.resource.data.title == 'New room post' &&
+              request.resource.data.subtitle == 'A participant shared a new post.' &&
+              request.resource.data.sessionId is string &&
+              get(session(request.resource.data.sessionId)).data.participants.size() == 2 &&
+              userCode() in get(session(request.resource.data.sessionId)).data.participants &&
+              request.resource.data.toCode in
+                get(session(request.resource.data.sessionId)).data.participants &&
+              !exists(sessionPost(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )) &&
+              getAfter(sessionPost(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.authorCode == userCode() &&
+              getAfter(sessionPost(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.encrypted == true
+            ) ||
+            (
+              request.resource.data.type == 'ooc_message' &&
+              notificationId == request.resource.data.requestId &&
+              request.resource.data.toCode != userCode() &&
+              request.resource.data.title == 'New OOC message' &&
+              request.resource.data.subtitle == 'A participant sent an OOC message.' &&
+              request.resource.data.sessionId is string &&
+              get(session(request.resource.data.sessionId)).data.participants.size() == 2 &&
+              userCode() in get(session(request.resource.data.sessionId)).data.participants &&
+              request.resource.data.toCode in
+                get(session(request.resource.data.sessionId)).data.participants &&
+              !exists(sessionOoc(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )) &&
+              getAfter(sessionOoc(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.authorCode == userCode() &&
+              getAfter(sessionOoc(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.encrypted == true
+            ) ||
+            (
+              request.resource.data.type == 'security_warning' &&
+              notificationId == request.resource.data.requestId &&
+              request.resource.data.sessionId == null &&
+              request.resource.data.toCode == userCode() &&
+              request.resource.data.title == 'Repeated device PIN failures' &&
+              request.resource.data.subtitle ==
+                'Several incorrect PIN attempts were made on this device.'
+            )
+          );
+        allow update: if registeredUser() &&
+          resource.data.toCode == userCode() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+          request.resource.data.read == true;
+        allow delete: if registeredUser() &&
+          resource.data.toCode == userCode();
+    }
+
     match /sessions_v2/{id} {
       function member() {
         return participant(get(session(id)).data);
@@ -270,6 +408,29 @@ service cloud.firestore {
           (data.get('editedAt', null) == null || data.get('editedAt', null) is timestamp) &&
           (!('revision' in data) ||
             (data.revision is int && data.revision >= 0 && data.revision <= 9007199254740991));
+      }
+
+      function validOocMessage(data) {
+        return data.keys().hasOnly([
+            'authorCode', 'authorName', 'content', 'contentIv', 'encrypted', 'createdAt'
+          ]) &&
+          data.keys().hasAll([
+            'authorCode', 'authorName', 'content', 'contentIv', 'encrypted', 'createdAt'
+          ]) &&
+          data.authorCode is string &&
+          data.authorName is string &&
+          ciphertext(data.content) &&
+          nonce(data.contentIv) &&
+          data.encrypted == true &&
+          data.createdAt is timestamp;
+      }
+
+      function validRoomChapter(chapterId, data) {
+        return data.keys().hasOnly(['name']) &&
+          data.keys().hasAll(['name']) &&
+          data.name is string &&
+          data.name.matches('^[A-Za-z0-9]([A-Za-z0-9 ._-]{0,78}[A-Za-z0-9._-])?$') &&
+          chapterId == data.name.lower();
       }
 
       function validRoomKey(data) {
@@ -364,6 +525,33 @@ service cloud.firestore {
         allow delete: if member() &&
           normalWritesAllowed() &&
           resource.data.authorCode == userCode();
+      }
+
+      match /ooc/{messageId} {
+        allow read: if member() && normalWritesAllowed();
+        allow create: if member() &&
+          normalWritesAllowed() &&
+          validId(messageId) &&
+          validOocMessage(request.resource.data) &&
+          request.resource.data.authorCode == userCode() &&
+          request.resource.data.authorName ==
+            get(profile(userCode())).data.displayNameOriginal &&
+          exists(roomKey(id, get(session(id)).data.participants[0])) &&
+          exists(roomKey(id, get(session(id)).data.participants[1])) &&
+          existsAfter(notification(messageId)) &&
+          getAfter(notification(messageId)).data.toCode in
+            get(session(id)).data.participants &&
+          getAfter(notification(messageId)).data.toCode != userCode() &&
+          getAfter(notification(messageId)).data.requestId == messageId &&
+          getAfter(notification(messageId)).data.sessionId == id &&
+          getAfter(notification(messageId)).data.type == 'ooc_message';
+      }
+
+      match /room_chapters/{chapterId} {
+        allow read: if member() && normalWritesAllowed();
+        allow create: if member() &&
+          normalWritesAllowed() &&
+          validRoomChapter(chapterId, request.resource.data);
       }
 
       match /write_guards/{guardId} {

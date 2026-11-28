@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../services/staged_account_service.dart';
+import '../services/staged_notification_service.dart';
 import '../services/staged_room_invites.dart';
 import 'staged_published_story_demo.dart';
 import 'staged_story_import_demo.dart';
@@ -43,10 +44,12 @@ class StagedRoomInvitesDemo extends StatefulWidget {
 
 class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
   late final StagedRoomInvites _service;
+  late final StagedNotificationService _notificationsService;
   late final StreamSubscription<User?> _authChanges;
   final _partner = TextEditingController();
   List<StagedRoomInvite> _invitations = [];
   List<StagedRoom> _rooms = [];
+  List<StagedNotification> _notifications = [];
   String? _error;
   String? _notice;
   bool _busy = false;
@@ -57,6 +60,11 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
   void initState() {
     super.initState();
     _service = StagedRoomInvites(
+      auth: widget.auth,
+      firestore: widget.firestore,
+      accountUid: widget.account.uid,
+    );
+    _notificationsService = StagedNotificationService(
       auth: widget.auth,
       firestore: widget.firestore,
       accountUid: widget.account.uid,
@@ -82,6 +90,7 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
       _invalidated = true;
       _invitations = [];
       _rooms = [];
+      _notifications = [];
       _loaded = false;
       _partner.clear();
       _notice = null;
@@ -149,13 +158,81 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
   Future<void> _refresh() async {
     final invites = await _service.invitations();
     final rooms = await _service.rooms();
+    final notifications = await _notificationsService.notifications();
     if (!mounted || _invalidated) return;
     setState(() {
       _invitations = invites;
       _rooms = rooms;
+      _notifications = notifications;
       _loaded = true;
     });
   }
+
+  Future<void> _markNotificationRead(StagedNotification notification) async {
+    await _notificationsService.markRead(notification.id);
+    if (!mounted || _invalidated) return;
+    await _refresh();
+  }
+
+  Future<void> _markAllNotificationsRead() async {
+    await _notificationsService.markAllRead(
+      _notifications
+          .where((notification) => !notification.isRead)
+          .map((notification) => notification.id),
+    );
+    if (!mounted || _invalidated) return;
+    await _refresh();
+  }
+
+  Future<void> _deleteNotification(StagedNotification notification) async {
+    await _notificationsService.delete(notification.id);
+    if (!mounted || _invalidated) return;
+    await _refresh();
+  }
+
+  bool _canOpenNotificationRoom(StagedNotification notification) =>
+      (notification.type == 'rp_post' ||
+          notification.type == 'ooc_message' ||
+          notification.type == 'accepted') &&
+      notification.sessionId != null &&
+      widget.functions != null;
+
+  Future<void> _openNotificationRoom(StagedNotification notification) async {
+    final sessionId = notification.sessionId;
+    if (!_canOpenNotificationRoom(notification) || sessionId == null) {
+      throw StateError('This notification has no openable room.');
+    }
+    await _notificationsService.markRead(notification.id);
+    if (!mounted || _invalidated) return;
+    await _refresh();
+    if (!mounted || _invalidated) return;
+    StagedRoom? room;
+    for (final candidate in _rooms) {
+      if (candidate.id == sessionId) {
+        room = candidate;
+        break;
+      }
+    }
+    if (room == null) {
+      throw StateError('The notification room is no longer available.');
+    }
+    await _openRoom(room, openOocChat: notification.type == 'ooc_message');
+  }
+
+  Future<void> _openRoom(StagedRoom room, {bool openOocChat = false}) =>
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => StagedPublishedStoryDemo(
+            auth: widget.auth,
+            firestore: widget.firestore,
+            functions: widget.functions!,
+            account: widget.account,
+            room: room,
+            storage: widget.storage,
+            openOocChatOnLoad: openOocChat,
+          ),
+        ),
+      );
 
   Future<void> _send() async {
     await _service.send(_partner.text);
@@ -291,6 +368,67 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
                   ),
                 ),
               const SizedBox(height: 16),
+              Text(
+                'Notifications',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              if (_loaded && _notifications.isEmpty)
+                const Text('No notifications yet.'),
+              if (_notifications.any((notification) => !notification.isRead))
+                TextButton(
+                  onPressed: _busy || _invalidated
+                      ? null
+                      : () => _run(_markAllNotificationsRead),
+                  child: const Text('Mark all read'),
+                ),
+              for (final notification in _notifications)
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(notification.title),
+                        Text(notification.subtitle),
+                        Text(notification.isRead ? 'Read' : 'Unread'),
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            if (!notification.isRead)
+                              TextButton(
+                                onPressed: _busy || _invalidated
+                                    ? null
+                                    : () => _run(
+                                        () =>
+                                            _markNotificationRead(notification),
+                                      ),
+                                child: const Text('Mark read'),
+                              ),
+                            if (_canOpenNotificationRoom(notification))
+                              TextButton(
+                                onPressed: _busy || _invalidated
+                                    ? null
+                                    : () => _run(
+                                        () =>
+                                            _openNotificationRoom(notification),
+                                      ),
+                                child: const Text('Open room'),
+                              ),
+                            TextButton(
+                              onPressed: _busy || _invalidated
+                                  ? null
+                                  : () => _run(
+                                      () => _deleteNotification(notification),
+                                    ),
+                              child: const Text('Delete notification'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 16),
               Text('Rooms', style: Theme.of(context).textTheme.titleLarge),
               if (_loaded && _rooms.isEmpty) const Text('No rooms loaded.'),
               for (final room in _rooms)
@@ -344,18 +482,7 @@ class _StagedRoomInvitesDemoState extends State<StagedRoomInvitesDemo> {
                           TextButton(
                             onPressed: _busy || _invalidated
                                 ? null
-                                : () => Navigator.of(context).push(
-                                    MaterialPageRoute<void>(
-                                      builder: (_) => StagedPublishedStoryDemo(
-                                        auth: widget.auth,
-                                        firestore: widget.firestore,
-                                        functions: widget.functions!,
-                                        account: widget.account,
-                                        room: room,
-                                        storage: widget.storage,
-                                      ),
-                                    ),
-                                  ),
+                                : () => _openRoom(room),
                             child: const Text('Open demo room'),
                           ),
                       ],

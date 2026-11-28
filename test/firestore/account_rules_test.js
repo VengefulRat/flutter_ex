@@ -376,6 +376,284 @@ test('room-key envelopes are created together and visible only to participants',
   expectStatus(await commit('alice', [{ delete: documentPrefix + alicePath }]), 403);
 });
 
+test('invite notifications are delivered and managed only by the recipient', async () => {
+  const alice = 'LR-ABCD-EFGH';
+  const bob = 'LR-JKLM-NPQR';
+  const id = 'notification-request';
+  const invitePath = `interests_v2/${id}`;
+  const notificationPath = `notifications_v2/${id}`;
+  const invite = { fromCode: alice, toCode: bob, status: 'pending' };
+  const notification = {
+    toCode: bob,
+    requestId: id,
+    sessionId: null,
+    type: 'interest',
+    title: 'New room invitation',
+    subtitle: 'You have received a room invitation.',
+    read: false,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  };
+  expectStatus(await commit('alice', [
+    write(invitePath, invite),
+    write(notificationPath, notification),
+  ]), 200);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'bob' }), 200);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'alice' }), 403);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'charlie' }), 403);
+  const listed = await request(':runQuery', {
+    uid: 'bob',
+    method: 'POST',
+    body: {
+      structuredQuery: {
+        from: [{ collectionId: 'notifications_v2' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'toCode' },
+            op: 'EQUAL',
+            value: { stringValue: bob },
+          },
+        },
+        orderBy: [
+          { field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' },
+        ],
+        limit: 50,
+      },
+    },
+  });
+  expectStatus(listed, 200);
+  assert.equal(
+    JSON.parse(listed.text).filter((entry) => entry.document).length,
+    1,
+  );
+  expectStatus(await commit('bob', [
+    write(notificationPath, { ...notification, read: true }),
+  ]), 200);
+  expectStatus(await commit('alice', [
+    write(notificationPath, { ...notification, read: true }),
+  ]), 403);
+  expectStatus(await commit('bob', [
+    write(notificationPath, { ...notification, read: false }),
+  ]), 403);
+  expectStatus(await commit('alice', [
+    { delete: documentPrefix + notificationPath },
+  ]), 403);
+  expectStatus(await commit('bob', [
+    { delete: documentPrefix + notificationPath },
+  ]), 200);
+  expectStatus(await commit('alice', [
+    write(notificationPath, notification),
+  ]), 403);
+});
+
+test('accepting an invitation notifies only the original sender', async () => {
+  const alice = 'LR-ABCD-EFGH';
+  const bob = 'LR-JKLM-NPQR';
+  const requestId = 'accepted-request';
+  const roomId = 'accepted-room';
+  const notificationId = 'accepted-notification';
+  const requestPath = `interests_v2/${requestId}`;
+  const roomPath = `sessions_v2/${roomId}`;
+  const notificationPath = `notifications_v2/${notificationId}`;
+  const notification = {
+    toCode: alice,
+    requestId,
+    sessionId: roomId,
+    type: 'accepted',
+    title: 'Invitation accepted',
+    subtitle: 'Your room invitation was accepted.',
+    read: false,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  };
+  expectStatus(await adminCommit([
+    write(requestPath, { fromCode: alice, toCode: bob, status: 'pending' }),
+  ]), 200);
+  expectStatus(await commit('bob', [
+    write(requestPath, {
+      fromCode: alice,
+      toCode: bob,
+      status: 'accepted',
+      sessionId: roomId,
+    }),
+    write(roomPath, { requestId, participants: [alice, bob] }),
+    write(notificationPath, notification),
+  ]), 200);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'alice' }), 200);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'bob' }), 403);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'charlie' }), 403);
+  expectStatus(await commit('bob', [
+    write(`notifications_v2/${notificationId}-duplicate`, notification),
+  ]), 403);
+});
+
+test('new room posts notify only their other participant', async () => {
+  const alice = 'LR-ABCD-EFGH';
+  const bob = 'LR-JKLM-NPQR';
+  const roomId = 'post-notification-room';
+  const postId = 'post-notification-post';
+  const notificationId = 'post-notification';
+  const roomPath = `sessions_v2/${roomId}`;
+  const postPath = `${roomPath}/posts/${postId}`;
+  const notificationPath = `notifications_v2/${notificationId}`;
+  const key = {
+    version: 1,
+    ephemeralPublicKey: Buffer.alloc(32, 3).toString('base64'),
+    nonce: Buffer.alloc(12, 4).toString('base64'),
+    ciphertext: Buffer.alloc(48, 5).toString('base64'),
+  };
+  expectStatus(await adminCommit([
+    write(roomPath, { requestId: 'post-request', participants: [alice, bob] }),
+    write(`${roomPath}/keys/${alice}`, key),
+    write(`${roomPath}/keys/${bob}`, key),
+  ]), 200);
+  const post = {
+    authorCode: alice,
+    authorName: 'Alice',
+    content: 'AAAAAAAAAAAAAAAAAAAAAA==',
+    contentIv: 'AAAAAAAAAAAAAAAA',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    encrypted: true,
+    revision: 0,
+  };
+  const notification = {
+    toCode: bob,
+    requestId: postId,
+    sessionId: roomId,
+    type: 'rp_post',
+    title: 'New room post',
+    subtitle: 'A participant shared a new post.',
+    read: false,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  };
+  expectStatus(await commit('alice', [
+    write(`${roomPath}/write_guards/posts`, { revision: 1 }),
+    write(postPath, post),
+    write(notificationPath, notification),
+  ]), 200);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'bob' }), 200);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'alice' }), 403);
+  expectStatus(await request(`/${notificationPath}`, { uid: 'charlie' }), 403);
+  expectStatus(await commit('alice', [
+    write(`notifications_v2/${notificationId}-forged`, {
+      ...notification,
+      requestId: 'missing-post',
+    }),
+  ]), 403);
+});
+
+test('OOC messages are encrypted, participant-only and notify atomically', async () => {
+  const aliceUid = 'ooc-alice';
+  const bobUid = 'ooc-bob';
+  const outsiderUid = 'ooc-outsider';
+  const alice = 'LR-2345-6789';
+  const bob = 'LR-BCDF-GHJK';
+  const outsider = 'LR-MNPR-STUV';
+  const roomId = 'ooc-room';
+  const messageId = 'ooc-message';
+  const roomPath = `sessions_v2/${roomId}`;
+  const messagePath = `${roomPath}/ooc/${messageId}`;
+  const notificationPath = `notifications_v2/${messageId}`;
+  for (const [uid, code] of [
+    [aliceUid, alice],
+    [bobUid, bob],
+    [outsiderUid, outsider],
+  ]) {
+    expectStatus(await commit(uid, registration(uid, code)), 200);
+  }
+  const key = {
+    version: 1,
+    ephemeralPublicKey: Buffer.alloc(32, 3).toString('base64'),
+    nonce: Buffer.alloc(12, 4).toString('base64'),
+    ciphertext: Buffer.alloc(48, 5).toString('base64'),
+  };
+  expectStatus(await adminCommit([
+    write(roomPath, { requestId: 'ooc-request', participants: [alice, bob] }),
+    write(`${roomPath}/keys/${alice}`, key),
+    write(`${roomPath}/keys/${bob}`, key),
+  ]), 200);
+
+  const message = {
+    authorCode: alice,
+    authorName: aliceUid,
+    content: Buffer.alloc(32, 6).toString('base64'),
+    contentIv: Buffer.alloc(12, 7).toString('base64'),
+    encrypted: true,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  };
+  const notification = {
+    toCode: bob,
+    requestId: messageId,
+    sessionId: roomId,
+    type: 'ooc_message',
+    title: 'New OOC message',
+    subtitle: 'A participant sent an OOC message.',
+    read: false,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  };
+  expectStatus(await commit(aliceUid, [
+    write(messagePath, message),
+    write(notificationPath, notification),
+  ]), 200);
+  expectStatus(await request(`/${messagePath}`, { uid: bobUid }), 200);
+  expectStatus(await request(`/${messagePath}`, { uid: outsiderUid }), 403);
+
+  expectStatus(await commit(aliceUid, [
+    write(`${roomPath}/ooc/no-notification`, {
+      ...message,
+      contentIv: Buffer.alloc(12, 8).toString('base64'),
+    }),
+  ]), 403);
+  expectStatus(await commit(aliceUid, [
+    write(`${roomPath}/ooc/plaintext`, { ...message, encrypted: false }),
+    write('notifications_v2/plaintext', {
+      ...notification,
+      requestId: 'plaintext',
+    }),
+  ]), 403);
+  expectStatus(await commit(aliceUid, [
+    write(`${roomPath}/ooc/forged-recipient`, {
+      ...message,
+      contentIv: Buffer.alloc(12, 9).toString('base64'),
+    }),
+    write('notifications_v2/forged-recipient', {
+      ...notification,
+      requestId: 'forged-recipient',
+      toCode: outsider,
+    }),
+  ]), 403);
+});
+
+test('security warnings can only be created for the signed-in account', async () => {
+  const alice = 'LR-ABCD-EFGH';
+  const id = 'device-security-warning';
+  const path = `notifications_v2/${id}`;
+  const warning = {
+    toCode: alice,
+    requestId: id,
+    sessionId: null,
+    type: 'security_warning',
+    title: 'Repeated device PIN failures',
+    subtitle: 'Several incorrect PIN attempts were made on this device.',
+    read: false,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  };
+  expectStatus(await commit('alice', [write(path, warning)]), 200);
+  expectStatus(await request(`/${path}`, { uid: 'alice' }), 200);
+  expectStatus(await request(`/${path}`, { uid: 'bob' }), 403);
+  expectStatus(await commit('bob', [
+    write(`notifications_v2/${id}-forged`, {
+      ...warning,
+      requestId: `${id}-forged`,
+    }),
+  ]), 403);
+  expectStatus(await commit('alice', [
+    write(`notifications_v2/${id}-invalid`, {
+      ...warning,
+      requestId: `${id}-invalid`,
+      subtitle: 'Forged warning',
+    }),
+  ]), 403);
+});
+
 test('only participants can read posts and only their author can change them', async () => {
   const post = {
     authorCode: 'LR-ABCD-EFGH',
@@ -593,6 +871,48 @@ test('a restore requires the other participant to approve frozen posts', async (
   })]), 200);
   expectStatus(await commit('bob', [{ delete: documentPrefix + livePath }]), 200);
   expectStatus(await commit('alice', [write(livePath, post)]), 403);
+});
+
+test('room chapters are append-only and available only to participants', async () => {
+  const alice = 'LR-ABCD-EFGH';
+  const bob = 'LR-JKLM-NPQR';
+  const room = 'sessions_v2/room-chapters';
+  const chapter = `${room}/room_chapters/chapter 2`;
+  expectStatus(await adminCommit([
+    write(room, { participants: [alice, bob] }),
+  ]), 200);
+  expectStatus(await commit('alice', [
+    write(chapter, { name: 'Chapter 2' }),
+  ]), 200);
+  expectStatus(await request(`/${chapter}`, { uid: 'bob' }), 200);
+  expectStatus(await request(`/${chapter}`, { uid: 'charlie' }), 403);
+  expectStatus(await commit('alice', [
+    write(chapter, { name: 'Renamed' }),
+  ]), 403);
+  expectStatus(await commit('alice', [{ delete: documentPrefix + chapter }]), 403);
+  expectStatus(await commit('alice', [
+    write(`${room}/room_chapters/chapter 3`, { name: 'Wrong ID' }),
+  ]), 403);
+  expectStatus(await commit('alice', [
+    write(`${room}/room_chapters/bad`, { name: 'Bad\tName' }),
+  ]), 403);
+  expectStatus(await commit('alice', [
+    write(`${room}/room_chapters/extra`, { name: 'Extra', title: 'No' }),
+  ]), 403);
+
+  const state = `${room}/restore/state`;
+  expectStatus(await adminCommit([write(state, {
+    status: 'uploading',
+  })]), 200);
+  expectStatus(await commit('alice', [
+    write(`${room}/room_chapters/chapter 3`, { name: 'Chapter 3' }),
+  ]), 403);
+  expectStatus(await request(`/${chapter}`, { uid: 'alice' }), 403);
+  expectStatus(await request(':commit', {
+    admin: true,
+    method: 'POST',
+    body: { writes: [{ delete: documentPrefix + state }] },
+  }), 200);
 });
 
 test('a full upload batch fits the staged rules access limits', async () => {

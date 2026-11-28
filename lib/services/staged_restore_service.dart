@@ -13,6 +13,13 @@ import 'staged_story_publish.dart';
 import 'staged_story_review.dart';
 import 'staged_story_upload.dart';
 
+class StagedRoomContent {
+  const StagedRoomContent({required this.posts, this.session});
+
+  final List<Map<String, dynamic>> posts;
+  final Map<String, dynamic>? session;
+}
+
 /// Coordinates the demo-only restore services using the shared room key.
 class StagedRestoreService {
   StagedRestoreService({
@@ -35,6 +42,9 @@ class StagedRestoreService {
   final StagedStoryReviewService _review;
   final StagedStoryPublishService _publish;
   final _cipher = RoomStoryCipher();
+  static final _roomChapterNamePattern = RegExp(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,78}[A-Za-z0-9._-])?$',
+  );
 
   Future<void> stage({
     required String sessionId,
@@ -105,24 +115,44 @@ class StagedRestoreService {
   Future<List<Map<String, dynamic>>> loadPublishedPosts({
     required String sessionId,
     required SimpleKeyPair identity,
-  }) => _loadPosts(sessionId: sessionId, identity: identity, allowNew: false);
+  }) async => (await _loadRoomContent(
+    sessionId: sessionId,
+    identity: identity,
+    allowNew: false,
+    includeSessionMetadata: false,
+  )).posts;
 
   /// Loads a new room or a completed, rejected or cancelled restore.
   Future<List<Map<String, dynamic>>> loadRoomPosts({
     required String sessionId,
     required SimpleKeyPair identity,
     bool includeEditVersions = false,
-  }) => _loadPosts(
+  }) async => (await _loadRoomContent(
     sessionId: sessionId,
     identity: identity,
     allowNew: true,
+    includeSessionMetadata: false,
+    includeEditVersions: includeEditVersions,
+  )).posts;
+
+  /// Loads a room's decrypted posts and, after restore, its published metadata.
+  Future<StagedRoomContent> loadRoomContent({
+    required String sessionId,
+    required SimpleKeyPair identity,
+    bool includeEditVersions = false,
+  }) => _loadRoomContent(
+    sessionId: sessionId,
+    identity: identity,
+    allowNew: true,
+    includeSessionMetadata: true,
     includeEditVersions: includeEditVersions,
   );
 
-  Future<List<Map<String, dynamic>>> _loadPosts({
+  Future<StagedRoomContent> _loadRoomContent({
     required String sessionId,
     required SimpleKeyPair identity,
     required bool allowNew,
+    required bool includeSessionMetadata,
     bool includeEditVersions = false,
   }) async {
     final account = await _accounts.currentAccount();
@@ -130,14 +160,14 @@ class StagedRestoreService {
     final stateRef = room.collection('restore').doc('state');
     const server = GetOptions(source: Source.server);
 
-    Future<(String, int)> readableState() async {
+    Future<(String, int, int?)> readableState() async {
       final snapshot = await stateRef.get(server);
       final data = snapshot.data();
       final version = data?['reviewVersion'];
       if (snapshot.metadata.isFromCache || snapshot.metadata.hasPendingWrites) {
         throw StateError('Restore changes are still syncing.');
       }
-      if (!snapshot.exists && allowNew) return ('new', 0);
+      if (!snapshot.exists && allowNew) return ('new', 0, null);
       final status = data?['status'];
       if (allowNew &&
           status == 'cancelled' &&
@@ -146,7 +176,7 @@ class StagedRestoreService {
           data?['decisionVersion'] is int &&
           (data!['decisionVersion'] as int) <= version &&
           (data['decisionVersion'] as int) >= 0) {
-        return ('cancelled', version);
+        return ('cancelled', version, null);
       }
       if ((status != 'completed' && !(allowNew && status == 'rejected')) ||
           version is! int ||
@@ -154,7 +184,19 @@ class StagedRestoreService {
           data?['decisionVersion'] != version) {
         throw StateError('The story restore is not complete.');
       }
-      return (status as String, version);
+      final metadataCount = data?['metadataCount'];
+      if (includeSessionMetadata &&
+          status == 'completed' &&
+          (metadataCount is! int ||
+              metadataCount < 1 ||
+              metadataCount > 1000000)) {
+        throw StateError('The completed story metadata count is invalid.');
+      }
+      return (
+        status as String,
+        version,
+        includeSessionMetadata && metadataCount is int ? metadataCount : null,
+      );
     }
 
     final state = await readableState();
@@ -188,6 +230,71 @@ class StagedRestoreService {
       posts: [for (final doc in snapshot.docs) StoryPost(doc.id, doc.data())],
       decrypt: (cipher, iv) => _cipher.decrypt(cipher, iv, key),
     );
+    Map<String, dynamic>? session;
+    if (includeSessionMetadata && state.$1 == 'completed') {
+      final metadataCount = state.$3!;
+      final metadataSnapshot = await room
+          .collection('story_metadata')
+          .get(server);
+      if (metadataSnapshot.metadata.isFromCache ||
+          metadataSnapshot.metadata.hasPendingWrites) {
+        throw StateError('Story metadata changes are still syncing.');
+      }
+      if (metadataSnapshot.docs.length != metadataCount) {
+        throw StateError('The story metadata count does not match.');
+      }
+      final backup = await decodeStagedStoryMetadata(
+        chunks: [
+          for (final doc in metadataSnapshot.docs)
+            StoryPost(doc.id, doc.data()),
+        ],
+        expectedCount: metadataCount,
+        decrypt: (cipher, iv) => _cipher.decrypt(cipher, iv, key),
+      );
+      session = Map.of(backup.session);
+    }
+    if (includeSessionMetadata) {
+      final chapterSnapshot = await room.collection('room_chapters').get(server);
+      if (chapterSnapshot.metadata.isFromCache ||
+          chapterSnapshot.metadata.hasPendingWrites) {
+        throw StateError('Room chapter changes are still syncing.');
+      }
+      final liveChapters = <String>[];
+      final seenChapters = <String>{};
+      for (final doc in chapterSnapshot.docs) {
+        final data = doc.data();
+        final name = data['name'];
+        if (data.length != 1 ||
+            name is! String ||
+            name != name.trim() ||
+            !_roomChapterNamePattern.hasMatch(name) ||
+            doc.id != name.toLowerCase() ||
+            !seenChapters.add(name.toLowerCase())) {
+          throw FormatException('Room chapter ${doc.id} is invalid.');
+        }
+        liveChapters.add(name);
+      }
+      if (liveChapters.isNotEmpty) {
+        final importedChapters = session?['chapters'];
+        if (importedChapters != null &&
+            (importedChapters is! List ||
+                importedChapters.any((chapter) => chapter is! String))) {
+          throw const FormatException('Story chapter metadata is invalid.');
+        }
+        final chapters = importedChapters == null
+            ? <String>[]
+            : importedChapters.cast<String>();
+        for (final chapter in liveChapters) {
+          if (!chapters.any(
+            (existing) => existing.toLowerCase() == chapter.toLowerCase(),
+          )) {
+            chapters.add(chapter);
+          }
+        }
+        session ??= <String, dynamic>{};
+        session['chapters'] = chapters;
+      }
+    }
     if (await readableState() != state) {
       throw StateError('The restore changed. Load the story again.');
     }
@@ -195,13 +302,37 @@ class StagedRestoreService {
     if (user == null || user.isAnonymous || user.uid != account.uid) {
       throw StateError('The signed-in account changed.');
     }
-    return List.unmodifiable([
-      for (final post in posts)
-        Map<String, dynamic>.unmodifiable({
-          ...post.data,
-          'id': post.id,
-          if (includeEditVersions) 'editVersion': versions[post.id]!,
-        }),
-    ]);
+    return StagedRoomContent(
+      posts: List.unmodifiable([
+        for (final post in posts)
+          Map<String, dynamic>.unmodifiable({
+            ...post.data,
+            'id': post.id,
+            if (includeEditVersions) 'editVersion': versions[post.id]!,
+          }),
+      ]),
+      session: session == null ? null : _freezeMap(session),
+    );
   }
+}
+
+Map<String, dynamic> _freezeMap(Map<String, dynamic> data) =>
+    Map.unmodifiable({
+      for (final entry in data.entries)
+        entry.key: _freezeValue(entry.value),
+    });
+
+Object? _freezeValue(Object? value) {
+  if (value is List) return List.unmodifiable(value.map(_freezeValue));
+  if (value is Map) {
+    final map = <String, dynamic>{};
+    for (final entry in value.entries) {
+      if (entry.key is! String) {
+        throw const FormatException('Story metadata has an invalid map key.');
+      }
+      map[entry.key as String] = _freezeValue(entry.value);
+    }
+    return Map.unmodifiable(map);
+  }
+  return value;
 }
