@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -23,7 +22,6 @@ import 'package:lore/services/staged_room_ooc_service.dart';
 import 'package:lore/services/staged_room_post_writer.dart';
 import 'package:lore/screens/staged_account_demo.dart';
 import 'package:lore/screens/login_screen.dart';
-import 'package:lore/screens/staged_ooc_chat_dialog.dart';
 import 'package:lore/screens/staged_published_story_demo.dart';
 import 'package:lore/screens/staged_room_invites_demo.dart';
 import 'package:lore/screens/staged_story_import_demo.dart';
@@ -143,6 +141,29 @@ void main() {
         }
       });
       expect(find.text(text), findsOneWidget);
+    }
+
+    Future<void> waitForInviteRefresh() async {
+      final refreshButton = find.widgetWithText(
+        TextButton,
+        'Refresh invitations and rooms',
+      );
+      await tester.runAsync(() async {
+        for (var i = 0; i < 300; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          await tester.pump();
+          if (refreshButton.evaluate().isNotEmpty &&
+              tester.widget<TextButton>(refreshButton).onPressed != null) {
+            return;
+          }
+        }
+      });
+      expect(
+        tester.widget<TextButton>(refreshButton).onPressed,
+        isNotNull,
+        reason:
+            'Current page text: ${tester.widgetList<Text>(find.byType(Text)).map((text) => text.data).whereType<String>().join(' | ')}',
+      );
     }
 
     final accounts = StagedAccountService(auth: auth, firestore: firestore);
@@ -358,6 +379,7 @@ void main() {
     );
     Navigator.of(tester.element(find.byType(StagedPublishedStoryDemo))).pop();
     await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
     await accounts.signIn(
       email: 'android-bob@example.invalid',
@@ -374,8 +396,12 @@ void main() {
       ),
     );
     final room = firestore.collection('sessions_v2').doc(roomId);
-    await waitFor('Open demo room');
-    await tester.ensureVisible(find.text('Open demo room'));
+    await waitForInviteRefresh();
+    await tester.scrollUntilVisible(
+      find.text('Open demo room'),
+      500,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.tap(find.text('Open demo room'));
     await waitFor('Open room');
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '654321');
@@ -978,9 +1004,16 @@ void main() {
         ),
       ),
     );
-    await waitFor(stagedRoomPostNotificationTitle);
-    await tester.ensureVisible(find.text('Open room'));
-    await tester.tap(find.text('Open room'));
+    await waitForInviteRefresh();
+    final openNewPostRoom = find.descendant(
+      of: find.ancestor(
+        of: find.text(stagedRoomPostNotificationTitle).first,
+        matching: find.byType(Card),
+      ),
+      matching: find.widgetWithText(TextButton, 'Open room'),
+    );
+    await tester.ensureVisible(openNewPostRoom);
+    await tester.tap(openNewPostRoom);
     await tester.pumpAndSettle();
     final openedRoomDemo = tester.widget<StagedPublishedStoryDemo>(
       find.byType(StagedPublishedStoryDemo),
@@ -1002,6 +1035,7 @@ void main() {
     );
     Navigator.of(tester.element(find.byType(StagedPublishedStoryDemo))).pop();
     await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
     await accounts.signIn(
       email: 'android-bob@example.invalid',
@@ -1046,20 +1080,56 @@ void main() {
               notification.requestId == oocMessageId,
         );
     expect(oocNotification.sessionId, roomId);
-    unawaited(
-      showDialog<void>(
-        context: tester.element(find.byType(StagedRoomInvitesDemo)),
-        builder: (_) => StagedOocChatDialog(
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StagedRoomInvitesDemo(
           auth: auth,
           firestore: firestore,
+          functions: functions,
           account: alice,
-          identity: aliceKey,
-          sessionId: roomId,
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await waitForInviteRefresh();
+    await tester.scrollUntilVisible(
+      find.text(stagedOocMessageNotificationTitle),
+      500,
+      scrollable: find.byType(Scrollable).first,
+    );
+    final openOocRoom = find.descendant(
+      of: find.ancestor(
+        of: find.text(stagedOocMessageNotificationTitle),
+        matching: find.byType(Card),
+      ),
+      matching: find.widgetWithText(TextButton, 'Open room'),
+    );
+    await tester.ensureVisible(openOocRoom);
+    await tester.tap(openOocRoom);
+    await tester.runAsync(() async {
+      for (var i = 0; i < 300; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        if (find.byType(StagedPublishedStoryDemo).evaluate().isNotEmpty) return;
+      }
+    });
+    expect(find.byType(StagedPublishedStoryDemo), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'PIN'), '123456');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Account password'),
+      'emulator-password',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Open room'));
     await waitFor('Ready to pause?');
+    expect(
+      (await StagedNotificationService(
+            auth: auth,
+            firestore: firestore,
+            accountUid: alice.uid,
+          ).notifications())
+          .singleWhere((notification) => notification.id == oocNotification.id)
+          .isRead,
+      isTrue,
+    );
     await tester.enterText(
       find.byKey(const ValueKey('staged-ooc-input')),
       'Got it.',
@@ -1073,6 +1143,7 @@ void main() {
     );
     await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
     await accounts.signIn(
       email: 'android-bob@example.invalid',
@@ -1174,25 +1245,30 @@ void main() {
         ),
       ),
     );
-    await waitFor('Open demo room');
-    await tester.ensureVisible(find.text('Open demo room'));
+    await waitForInviteRefresh();
+    await tester.scrollUntilVisible(
+      find.text('Open demo room'),
+      500,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.tap(find.text('Open demo room'));
-    await waitFor('Open room');
+    await tester.pumpAndSettle();
+    expect(find.byType(StagedPublishedStoryDemo), findsOneWidget);
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '000000');
     await tester.enterText(
       find.widgetWithText(TextField, 'Account password'),
       'emulator-password',
     );
-    await tester.ensureVisible(find.text('Open room'));
-    await tester.tap(find.text('Open room'));
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Open room'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Open room'));
     await waitFor('The password or PIN is incorrect.');
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '654321');
     await tester.enterText(
       find.widgetWithText(TextField, 'Account password'),
       'emulator-password',
     );
-    await tester.ensureVisible(find.text('Open room'));
-    await tester.tap(find.text('Open room'));
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Open room'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Open room'));
     await waitFor('Posts: 2');
     expect(find.text('Imported demo story'), findsOneWidget);
     expect(find.text('A restored story for testing.'), findsOneWidget);
@@ -1208,6 +1284,7 @@ void main() {
     final addChapterButton = find.byKey(const ValueKey('add-room-chapter'));
     await tester.ensureVisible(addChapterButton);
     await tester.tap(addChapterButton);
+    await tester.pumpAndSettle();
     await tester.enterText(
       find.widgetWithText(TextField, 'Chapter name'),
       'Chapter 2',
@@ -1231,7 +1308,16 @@ void main() {
       find.byType(SuperEditorBox),
     );
     final quoteAlice = find.byKey(const ValueKey('quote-post-post-alice'));
-    await tester.ensureVisible(quoteAlice);
+    await tester.scrollUntilVisible(
+      quoteAlice,
+      120,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView).first,
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     await tester.tap(quoteAlice);
     await tester.pumpAndSettle();
     expect(find.textContaining('Replying to Alice'), findsOneWidget);

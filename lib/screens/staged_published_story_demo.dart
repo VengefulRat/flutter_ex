@@ -384,36 +384,31 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
   Future<void> _addChapter() async {
     final identity = _unlockedIdentity;
     if (_busy || _invalidated || _needsRefresh || identity == null) return;
-    final controller = TextEditingController();
-    String? enteredName;
-    try {
-      enteredName = await showDialog<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Add chapter'),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            maxLength: 80,
-            decoration: const InputDecoration(labelText: 'Chapter name'),
-            onSubmitted: (value) => Navigator.pop(context, value),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              key: const ValueKey('confirm-add-room-chapter'),
-              onPressed: () => Navigator.pop(context, controller.text),
-              child: const Text('Save chapter'),
-            ),
-          ],
+    var chapterName = '';
+    final enteredName = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Add chapter'),
+        content: TextField(
+          autofocus: true,
+          maxLength: 80,
+          decoration: const InputDecoration(labelText: 'Chapter name'),
+          onChanged: (value) => chapterName = value,
+          onSubmitted: (value) => Navigator.pop(context, value),
         ),
-      );
-    } finally {
-      controller.dispose();
-    }
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm-add-room-chapter'),
+            onPressed: () => Navigator.pop(context, chapterName),
+            child: const Text('Save chapter'),
+          ),
+        ],
+      ),
+    );
     if (enteredName == null || !mounted || _invalidated) return;
     final name = enteredName.trim();
     try {
