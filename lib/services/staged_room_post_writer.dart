@@ -40,11 +40,23 @@ class StagedRoomPostWriter implements RoomPostWriter {
        _accounts = StagedAccountService(auth: auth, firestore: firestore),
        _keys = StagedRoomKeyService(auth: auth, firestore: firestore);
 
+  StagedRoomPostWriter.production({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+    required Account account,
+    required SimpleKeyPair identity,
+  }) : _auth = auth,
+       _firestore = firestore,
+       _account = account,
+       _identity = identity,
+       _accounts = AccountService(auth: auth, firestore: firestore),
+       _keys = StagedRoomKeyService.production(auth: auth, firestore: firestore);
+
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
-  final StagedAccount _account;
+  final Account _account;
   final SimpleKeyPair _identity;
-  final StagedAccountService _accounts;
+  final AccountService _accounts;
   final StagedRoomKeyService _keys;
   final _cipher = RoomStoryCipher();
   static final _idPattern = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
@@ -290,6 +302,44 @@ class StagedRoomPostWriter implements RoomPostWriter {
         ? null
         : await _cipher.encrypt(contentRuns, key);
     _requireUser();
+    await _mutatePostIfUnchanged(
+      post: post,
+      version: version,
+      mutate: (transaction) => transaction.update(post, {
+        'content': encrypted['cipher']!,
+        'contentIv': encrypted['iv']!,
+        'textColor': textColor?.toARGB32(),
+        'edited': true,
+        'editedAt': FieldValue.serverTimestamp(),
+        'revision': version.revision + 1,
+        if (contentRuns != null) ...{
+          'contentRuns': runs?['cipher'],
+          'contentRunsIv': runs?['iv'],
+        },
+      }),
+    );
+  }
+
+  Future<void> deletePostIfUnchanged({
+    required String sessionId,
+    required String postId,
+    required StagedPostVersion version,
+  }) async {
+    final post = _post(sessionId, postId);
+    await _key(sessionId, create: false);
+    _requireUser();
+    await _mutatePostIfUnchanged(
+      post: post,
+      version: version,
+      mutate: (transaction) => transaction.delete(post),
+    );
+  }
+
+  Future<void> _mutatePostIfUnchanged({
+    required DocumentReference<Map<String, dynamic>> post,
+    required StagedPostVersion version,
+    required void Function(Transaction) mutate,
+  }) async {
     bool matches(Map<String, dynamic>? data) =>
         data != null &&
         (data['revision'] ?? 0) == version.revision &&
@@ -301,18 +351,7 @@ class StagedRoomPostWriter implements RoomPostWriter {
       conflict = await _firestore.runTransaction<bool>((transaction) async {
         final snapshot = await transaction.get(post);
         if (!matches(snapshot.data())) return true;
-        transaction.update(post, {
-          'content': encrypted['cipher']!,
-          'contentIv': encrypted['iv']!,
-          'textColor': textColor?.toARGB32(),
-          'edited': true,
-          'editedAt': FieldValue.serverTimestamp(),
-          'revision': version.revision + 1,
-          if (contentRuns != null) ...{
-            'contentRuns': runs?['cipher'],
-            'contentRunsIv': runs?['iv'],
-          },
-        });
+        mutate(transaction);
         return false;
       });
     } on FirebaseException catch (error) {

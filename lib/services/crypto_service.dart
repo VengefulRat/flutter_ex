@@ -5,6 +5,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:pointycastle/export.dart' as pc;
+import 'room_story_cipher.dart';
 
 class CryptoService {
   static final CryptoService _instance = CryptoService._internal();
@@ -30,8 +31,9 @@ class CryptoService {
   }
 
   final _storage = const FlutterSecureStorage(aOptions: AndroidOptions(encryptedSharedPreferences: true));
-  final _db = FirebaseFirestore.instance;
+  late final _db = FirebaseFirestore.instance;
   final _aesGcm = AesGcm.with256bits();
+  final _storyCipher = RoomStoryCipher();
   final _pbkdf2 = Pbkdf2(macAlgorithm: Hmac.sha256(), iterations: 100000, bits: 256);
 
   final Map<String, SecretKey> _sessionKeyCache = {};
@@ -194,21 +196,15 @@ class CryptoService {
   }
 
   Future<Map<String, String>> encryptContent(String plaintext, SecretKey sessionKey) async {
-    final nonce = _aesGcm.newNonce();
-    final encrypted = await _aesGcm.encrypt(utf8.encode(plaintext), secretKey: sessionKey, nonce: nonce);
-    final cipherWithMac = encrypted.cipherText + encrypted.mac.bytes;
-    return {'cipher': base64.encode(cipherWithMac), 'iv': base64.encode(nonce)};
+    return _storyCipher.encrypt(plaintext, sessionKey);
   }
 
   Future<String?> decryptContent({required String cipherB64, required String ivB64, required SecretKey sessionKey}) async {
     try {
-      final raw = base64.decode(cipherB64);
-      final iv = base64.decode(ivB64);
-      final cipherText = raw.sublist(0, raw.length - 16);
-      final mac = Mac(raw.sublist(raw.length - 16));
-      final decrypted = await _aesGcm.decrypt(SecretBox(cipherText, nonce: iv, mac: mac), secretKey: sessionKey);
-      return utf8.decode(decrypted);
-    } catch (_) {
+      return await _storyCipher.decrypt(cipherB64, ivB64, sessionKey);
+    } on FormatException {
+      return null;
+    } on SecretBoxAuthenticationError {
       return null;
     }
   }

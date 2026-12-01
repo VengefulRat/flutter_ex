@@ -6,8 +6,11 @@ import '../settings.dart';
 import '../models/world.dart';
 import '../spark_content.dart';
 import '../services/firestore_service.dart';
+import '../services/auth_service.dart';
+import '../services/private_library.dart';
 import '../services/sandbox_sync.dart';
 import '../widgets/colour_picker.dart';
+import '../widgets/private_image.dart';
 import '../widgets/card_frame.dart';
 import '../widgets/holo_card_v2.dart';
 import 'dart:math';
@@ -16,6 +19,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:uuid/uuid.dart';
 
 class IdeaGenerator {
   static final _rnd = Random();
@@ -843,24 +847,116 @@ class _SandboxScreenState extends State<SandboxScreen>
   List<CharacterEntry> _characters = [];
   bool _loaded = false;
   bool _isImporting = false;
+  late final PrivateLibrary? _worldLibrary;
+  late final PrivateLibrary? _characterLibrary;
+  String? _loadError;
 
   @override
   void initState() {
     super.initState();
+    final secure = AuthService().secureAccount != null;
+    _worldLibrary = secure ? PrivateLibrary('worlds') : null;
+    _characterLibrary = secure ? PrivateLibrary('characters') : null;
     _tab = TabController(length: 2, vsync: this);
     appSettings.addListener(_rebuild);
     _loadData();
   }
 
   Future<void> _loadData() async {
-    final worlds = await SandboxStorage.loadWorlds();
-    final chars = await SandboxStorage.loadCharacters();
+    List<WorldEntry> worlds;
+    List<CharacterEntry> chars;
+    try {
+      worlds = _worldLibrary == null
+          ? await SandboxStorage.loadWorlds()
+          : (await _worldLibrary.load()).map(WorldEntry.fromJson).toList();
+      chars = _characterLibrary == null
+          ? await SandboxStorage.loadCharacters()
+          : (await _characterLibrary.load()).map(CharacterEntry.fromJson).toList();
+    } catch (error) {
+      if (mounted) setState(() => _loadError = '$error');
+      return;
+    }
     if (mounted) {
       setState(() {
         _worlds = worlds;
         _characters = chars;
         _loaded = true;
+        _loadError = null;
       });
+    }
+  }
+
+  Future<void> _saveWorld(WorldEntry world) async {
+    if (_worldLibrary == null) {
+      await SandboxStorage.saveWorlds(_worlds);
+      SandboxSync.pushWorlds(_worlds);
+      return;
+    }
+    try {
+      await _worldLibrary.save(world.toJson());
+    } catch (error) {
+      _showSyncError(error);
+    }
+  }
+
+  Future<bool> _saveCharacter(CharacterEntry character) async {
+    if (_characterLibrary == null) {
+      await SandboxStorage.saveCharacters(_characters);
+      SandboxSync.pushCharacters(_characters);
+      return true;
+    }
+    try {
+      await _characterLibrary.save(character.toJson());
+      return true;
+    } catch (error) {
+      _showSyncError(error);
+      return false;
+    }
+  }
+
+  Future<void> _deletePrivate(PrivateLibrary library, String id) async {
+    try {
+      await library.delete(id);
+    } catch (error) {
+      _showSyncError(error);
+    }
+  }
+
+  void _showSyncError(Object error) {
+    if (mounted) {
+      if (_worldLibrary?.hasConflict == true ||
+          _characterLibrary?.hasConflict == true) {
+        setState(() => _loadError = '$error');
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Sandbox sync failed: $error')),
+      );
+    }
+  }
+
+  Future<void> _resolveConflict() async {
+    final library = _worldLibrary?.hasConflict == true
+        ? _worldLibrary
+        : _characterLibrary;
+    if (library == null || !library.hasConflict) return;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Keep both versions?'),
+        content: const Text('Your edits will be saved as a new item. '
+            'A conflicting deletion will be cancelled.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Keep both')),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    try {
+      await library.keepConflictAsCopy();
+      await _loadData();
+    } catch (error) {
+      if (mounted) setState(() => _loadError = '$error');
     }
   }
 
@@ -887,7 +983,21 @@ class _SandboxScreenState extends State<SandboxScreen>
               _buildTopBar(),
               _buildTabBar(),
               Expanded(
-                child: !_loaded
+                child: _loadError != null
+                    ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Text('Could not load sandbox: $_loadError'),
+                        TextButton(onPressed: () {
+                          setState(() {
+                            _loadError = null;
+                            _loaded = false;
+                          });
+                          _loadData();
+                        }, child: const Text('Retry')),
+                        if (_worldLibrary?.hasConflict == true ||
+                            _characterLibrary?.hasConflict == true)
+                          TextButton(onPressed: _resolveConflict, child: const Text('Keep both versions')),
+                      ]))
+                    : !_loaded
                     ? const Center(
                         child: SizedBox(
                           width: 20,
@@ -921,8 +1031,7 @@ class _SandboxScreenState extends State<SandboxScreen>
                                 );
                                 if (i != -1) _characters[i] = updatedChar;
                               });
-                              SandboxStorage.saveCharacters(_characters);
-                              SandboxSync.pushCharacters(_characters);
+                              _saveCharacter(updatedChar);
                             },
                           ),
                         ],
@@ -1021,7 +1130,9 @@ class _SandboxScreenState extends State<SandboxScreen>
               right: 16,
               bottom: 16,
               child: GestureDetector(
-                onTap: _tab.index == 0 ? _addWorld : _addCharacter,
+                onTap: _loaded && _loadError == null
+                    ? (_tab.index == 0 ? _addWorld : _addCharacter)
+                    : null,
                 child: Container(
                   width: 52,
                   height: 52,
@@ -1179,7 +1290,7 @@ class _SandboxScreenState extends State<SandboxScreen>
         ),
         const Spacer(),
         if (appSettings.sandboxShowSpark) GestureDetector(
-          onTap: _showIdeaGenerator,
+          onTap: _loaded && _loadError == null ? _showIdeaGenerator : null,
           child: Container(
             margin: const EdgeInsets.only(right: 16),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -1290,9 +1401,13 @@ class _SandboxScreenState extends State<SandboxScreen>
     if (confirmed != true) return;
     if (!mounted) return;
     setState(() => _worlds.removeWhere((w) => w.id == id));
-    SandboxStorage.saveWorlds(_worlds);
-    SandboxSync.pushWorlds(_worlds);
-    _fs.incrementUserCounter('worldsCreated', -1);
+    if (_worldLibrary == null) {
+      SandboxStorage.saveWorlds(_worlds);
+      SandboxSync.pushWorlds(_worlds);
+      _fs.incrementUserCounter('worldsCreated', -1);
+    } else {
+      _deletePrivate(_worldLibrary, id);
+    }
   }
 
   void _updateWorldSilently(WorldEntry updatedWorld) {
@@ -1321,9 +1436,10 @@ class _SandboxScreenState extends State<SandboxScreen>
                 _worlds.insert(0, w);
               }
             });
-            SandboxStorage.saveWorlds(_worlds);
-            SandboxSync.pushWorlds(_worlds);
-            if (isNew) _fs.incrementUserCounter('worldsCreated', 1);
+            _saveWorld(w);
+            if (isNew && _worldLibrary == null) {
+              _fs.incrementUserCounter('worldsCreated', 1);
+            }
           },
         ),
       ),
@@ -1410,9 +1526,13 @@ class _SandboxScreenState extends State<SandboxScreen>
     if (confirmed != true) return;
     if (!mounted) return;
     setState(() => _characters.removeWhere((c) => c.id == id));
-    SandboxStorage.saveCharacters(_characters);
-    SandboxSync.pushCharacters(_characters);
-    _fs.incrementUserCounter('charactersCreated', -1);
+    if (_characterLibrary == null) {
+      SandboxStorage.saveCharacters(_characters);
+      SandboxSync.pushCharacters(_characters);
+      _fs.incrementUserCounter('charactersCreated', -1);
+    } else {
+      _deletePrivate(_characterLibrary, id);
+    }
   }
 
   Future<void> _copyDeorumJsonFromFile() async {
@@ -1491,7 +1611,7 @@ class _SandboxScreenState extends State<SandboxScreen>
       Map<String, dynamic> data = (decoded is List) ? decoded.first : decoded;
 
       final newChar = CharacterEntry(
-        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        id: const Uuid().v4(),
         name: data['name'] ?? data['char_name'] ?? 'Unknown Name',
         pronouns: data['gender'] ?? data['pronouns'] ?? '',
         age: data['age']?.toString() ?? '',
@@ -1510,20 +1630,9 @@ class _SandboxScreenState extends State<SandboxScreen>
           _isImporting = false; // Hide loading overlay
         });
 
-        try {
-          await SandboxStorage.saveCharacters(_characters);
-        } catch (e) {
-          debugPrint("Storage save failed: $e");
-        }
-        try {
-          SandboxSync.pushCharacters(_characters);
-        } catch (e) {
-          debugPrint("Sync failed: $e");
-        }
-        try {
+        if (!await _saveCharacter(newChar)) return;
+        if (_characterLibrary == null) {
           _fs.incrementUserCounter('charactersCreated', 1);
-        } catch (e) {
-          debugPrint("Counter failed: $e");
         }
 
         // 2. The Pop-Up Box (No more SnackBars)
@@ -1604,9 +1713,10 @@ class _SandboxScreenState extends State<SandboxScreen>
                 _characters.insert(0, c);
               }
             });
-            SandboxStorage.saveCharacters(_characters);
-            SandboxSync.pushCharacters(_characters);
-            if (isNew) _fs.incrementUserCounter('charactersCreated', 1);
+            _saveCharacter(c);
+            if (isNew && _characterLibrary == null) {
+              _fs.incrementUserCounter('charactersCreated', 1);
+            }
           },
         ),
       ),
@@ -1616,9 +1726,8 @@ class _SandboxScreenState extends State<SandboxScreen>
   void _saveWorldDirectly(Map<String, String> map) {
     final newWorld = _mapToWorldEntry(map);
     setState(() => _worlds.insert(0, newWorld));
-    SandboxStorage.saveWorlds(_worlds);
-    SandboxSync.pushWorlds(_worlds);
-    _fs.incrementUserCounter('worldsCreated', 1);
+    _saveWorld(newWorld);
+    if (_worldLibrary == null) _fs.incrementUserCounter('worldsCreated', 1);
   }
 
   void _saveCharacterDirectly(Map<String, String> map, {String? plotText}) {
@@ -1630,9 +1739,8 @@ class _SandboxScreenState extends State<SandboxScreen>
     newChar.notes = notes;
 
     setState(() => _characters.insert(0, newChar));
-    SandboxStorage.saveCharacters(_characters);
-    SandboxSync.pushCharacters(_characters);
-    _fs.incrementUserCounter('charactersCreated', 1);
+    _saveCharacter(newChar);
+    if (_characterLibrary == null) _fs.incrementUserCounter('charactersCreated', 1);
   }
 
   void _showIdeaGenerator() {
@@ -2086,7 +2194,7 @@ class _SandboxScreenState extends State<SandboxScreen>
   }
 
   WorldEntry _mapToWorldEntry(Map<String, String> map) => WorldEntry(
-    id: DateTime.now().millisecondsSinceEpoch.toString(),
+    id: const Uuid().v4(),
     name: map['name']!,
     genre: map['genre']!,
     tone: map['tone']!,
@@ -2105,7 +2213,7 @@ class _SandboxScreenState extends State<SandboxScreen>
   CharacterEntry _mapToCharacterEntry(
     Map<String, String> map,
   ) => CharacterEntry(
-    id: DateTime.now().millisecondsSinceEpoch.toString(),
+    id: const Uuid().v4(),
     name: map['name']!,
     pronouns: map['pronouns']!,
     age: map['age']!,
@@ -2262,7 +2370,7 @@ class _WorldCard extends StatelessWidget {
                             panEnabled: true,
                             minScale: 1.0,
                             maxScale: 4.0,
-                            child: Image.network(
+                            child: PrivateImage(
                               world.mapUrl!,
                               fit: BoxFit.contain,
                             ),
@@ -2492,10 +2600,9 @@ class _SandboxCharacterCard extends StatelessWidget {
                   fit: StackFit.expand,
                   children: [
                     if (character.avatarUrl != null)
-                      Image.network(
+                      PrivateImage(
                         character.avatarUrl!,
                         fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => const SizedBox(),
                       ),
 
                     Container(
@@ -2647,6 +2754,7 @@ class _WorldEditorScreenState extends State<WorldEditorScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tab;
   late WorldEntry _working;
+  late final bool _private;
 
   String? _mapUrl;
   bool _uploadingMap = false;
@@ -2663,6 +2771,7 @@ class _WorldEditorScreenState extends State<WorldEditorScreen>
   void initState() {
     super.initState();
     _tab = TabController(length: 5, vsync: this);
+    _private = AuthService().secureAccount != null;
     final w = widget.world;
     _working = w != null
         ? WorldEntry(
@@ -2680,7 +2789,7 @@ class _WorldEditorScreenState extends State<WorldEditorScreen>
             mapUrl: w.mapUrl,
           )
         : WorldEntry(
-            id: DateTime.now().millisecondsSinceEpoch.toString(),
+            id: const Uuid().v4(),
             name: '',
           );
 
@@ -2721,14 +2830,20 @@ class _WorldEditorScreenState extends State<WorldEditorScreen>
     setState(() => _uploadingMap = true);
 
     try {
-      final ref = FirebaseStorage.instance.ref().child(
-        'worlds/${_working.id}_map.jpg',
-      );
-      await ref.putData(await image.readAsBytes());
-      final url = await ref.getDownloadURL();
-
-      final freshUrl = '$url?v=${DateTime.now().millisecondsSinceEpoch}';
-      await NetworkImage(url).evict();
+      String freshUrl;
+      if (_private) {
+        freshUrl = await PrivateLibraryImage.upload(
+          'worlds', _working.id, await image.readAsBytes(),
+        );
+      } else {
+        final ref = FirebaseStorage.instance.ref().child(
+          'worlds/${_working.id}_map.jpg',
+        );
+        await ref.putData(await image.readAsBytes());
+        final url = await ref.getDownloadURL();
+        freshUrl = '$url?v=${DateTime.now().millisecondsSinceEpoch}';
+        await NetworkImage(url).evict();
+      }
 
       if (!mounted) return;
       setState(() {
@@ -2954,12 +3069,6 @@ class _WorldEditorScreenState extends State<WorldEditorScreen>
                       decoration: BoxDecoration(
                         color: cVoid,
                         border: Border.all(color: cAsh),
-                        image: _mapUrl != null
-                            ? DecorationImage(
-                                image: NetworkImage(_mapUrl!),
-                                fit: BoxFit.cover,
-                              )
-                            : null,
                       ),
                       child: _uploadingMap
                           ? const Center(
@@ -2987,7 +3096,7 @@ class _WorldEditorScreenState extends State<WorldEditorScreen>
                                       ],
                                     ),
                                   )
-                                : null),
+                                : PrivateImage(_mapUrl!)),
                     ),
                   ),
                   const SizedBox(height: 24), ],
@@ -3331,6 +3440,7 @@ class CharacterEditorScreen extends StatefulWidget {
 
 class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
   late CharacterEntry _working;
+  late final bool _private;
   late TextEditingController _nameCtrl,
       _pronounsCtrl,
       _ageCtrl,
@@ -3347,6 +3457,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
   void initState() {
     super.initState();
     final c = widget.character;
+    _private = AuthService().secureAccount != null;
     _working = c != null
         ? CharacterEntry(
             id: c.id,
@@ -3364,7 +3475,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
             avatarUrl: c.avatarUrl,
           )
         : CharacterEntry(
-            id: DateTime.now().millisecondsSinceEpoch.toString(),
+            id: const Uuid().v4(),
             name: '',
           );
     _avatarUrl = _working.avatarUrl;
@@ -3387,13 +3498,18 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
     setState(() => _uploading = true);
 
     try {
-      final ref = FirebaseStorage.instance.ref().child(
-        'characters/${_working.id}.jpg',
-      );
-      await ref.putData(bytes);
-      final url = await ref.getDownloadURL();
-      final freshUrl = '$url?v=${DateTime.now().millisecondsSinceEpoch}';
-      await NetworkImage(url).evict();
+      String freshUrl;
+      if (_private) {
+        freshUrl = await PrivateLibraryImage.upload('characters', _working.id, bytes);
+      } else {
+        final ref = FirebaseStorage.instance.ref().child(
+          'characters/${_working.id}.jpg',
+        );
+        await ref.putData(bytes);
+        final url = await ref.getDownloadURL();
+        freshUrl = '$url?v=${DateTime.now().millisecondsSinceEpoch}';
+        await NetworkImage(url).evict();
+      }
 
       if (!mounted) return;
       setState(() {
@@ -3489,12 +3605,6 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                       shape: BoxShape.circle,
                       color: cInk,
                       border: Border.all(color: cAsh),
-                      image: _avatarUrl != null
-                          ? DecorationImage(
-                              image: NetworkImage(_avatarUrl!),
-                              fit: BoxFit.cover,
-                            )
-                          : null,
                     ),
                     child: _uploading
                         ? const Center(
@@ -3509,7 +3619,7 @@ class _CharacterEditorScreenState extends State<CharacterEditorScreen> {
                                   size: 16,
                                   color: cSmoke,
                                 )
-                              : null),
+                              : ClipOval(child: PrivateImage(_avatarUrl!))),
                   ),
                 ),
 

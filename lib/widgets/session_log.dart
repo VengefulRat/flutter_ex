@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../theme.dart';
 import '../models/world.dart';
+import '../services/private_library.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'dart:async';
 
 // ─────────────────────────────────────────
@@ -90,8 +92,15 @@ class LogEntry {
 // STORAGE — one log per session
 // ─────────────────────────────────────────
 class SessionLog extends ChangeNotifier {
-  SessionLog._(this._storageKey);
+  SessionLog._(this._storageKey) : _secureLibrary = null;
+  SessionLog.secure(String sessionId)
+      : _storageKey = 'lore_log_$sessionId',
+        _secureLibrary = PrivateLibrary.sharedRoom('log', sessionId);
   final String _storageKey;
+  final PrivateLibrary? _secureLibrary;
+  bool get isSecure => _secureLibrary != null;
+  bool get hasConflict => _secureLibrary?.hasConflict == true;
+  bool get isAccessible => _secureLibrary?.isAccessible ?? true;
 
   // Session ID is encoded in the storage key: 'lore_log_<sessionId>'
   String get sessionId {
@@ -119,6 +128,20 @@ class SessionLog extends ChangeNotifier {
   }
 
   Future<void> _doLoad() async {
+    if (_secureLibrary != null) {
+      try {
+        final entries = await _secureLibrary.load();
+        _entries
+          ..clear()
+          ..addAll(entries.map(LogEntry.fromJson))
+          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        _loaded = true;
+        notifyListeners();
+        return;
+      } finally {
+        _loading = null;
+      }
+    }
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_storageKey);
     if (raw != null) {
@@ -138,6 +161,10 @@ class SessionLog extends ChangeNotifier {
   }
 
   Future<void> _save() async {
+    if (_secureLibrary != null) {
+      notifyListeners();
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
       _storageKey,
@@ -277,6 +304,11 @@ class SessionLog extends ChangeNotifier {
   // Pull shared log from Firestore into THIS log only.
   // Never touches _importedCharacters, Sandbox, or bottom write-as.
   Future<void> syncFromCloud() async {
+    if (_secureLibrary != null) {
+      _loaded = false;
+      await load();
+      return;
+    }
     try {
       final cloud = await FirestoreService().logEntries(sessionId).first;
       await load();
@@ -292,21 +324,37 @@ class SessionLog extends ChangeNotifier {
   }
 
   Future<void> pushToCloud(LogEntry e) async {
+    if (_secureLibrary != null) {
+      await _secureLibrary.save(e.toJson());
+      return;
+    }
     try { await FirestoreService().upsertLogEntry(sessionId: sessionId, entryJson: e.toJson()); } catch (err) { print('push log failed: $err'); }
   }
 
   Future<void> deleteFromCloud(String id) async {
+    if (_secureLibrary != null) {
+      await _secureLibrary.delete(id);
+      return;
+    }
     try { await FirestoreService().deleteLogEntry(sessionId: sessionId, entryId: id); } catch (err) { print('delete log cloud failed: $err'); }
   }
 
   StreamSubscription? _liveSub;
 
 Future<void> startLiveSync() async {
+  if (_secureLibrary != null) return;
   if (_liveSub != null) return;
   await load();
   _liveSub = FirestoreService().logEntries(sessionId).listen((cloud) async {
     // ... your code as-is ...
   });
+}
+
+Future<void> keepConflictAsCopy() async {
+  if (_secureLibrary == null) throw StateError('The log is not secure.');
+  await _secureLibrary.keepConflictAsCopy();
+  _loaded = false;
+  await load();
 }
 
   Future<void> update(LogEntry e) async {
@@ -341,8 +389,8 @@ Future<void> startLiveSync() async {
 // PUBLIC ENTRY POINTS
 // ─────────────────────────────────────────
 class SessionLogSheet {
-  static Future<void> show(BuildContext context, String sessionId) async {
-    final log = SessionLog.forSession(sessionId);
+  static Future<void> show(BuildContext context, String sessionId, {SessionLog? secureLog}) async {
+    final log = secureLog ?? SessionLog.forSession(sessionId);
     await log.load();
     await log.syncFromCloud();
     await log.startLiveSync();
@@ -362,16 +410,18 @@ class SessionLogSheet {
     required BuildContext context,
     required String sessionId,
     required String selectedText,
+    SessionLog? secureLog,
   }) async {
-    final log = SessionLog.forSession(sessionId);
+    final log = secureLog ?? SessionLog.forSession(sessionId);
     await log.load();
     await log.syncFromCloud();
     if (!context.mounted) return;
-    await showDialog(
+    final error = await showDialog<Object>(
       context: context,
       builder: (_) =>
           _AddFromSelectionDialog(log: log, selectedText: selectedText),
     );
+    if (error != null) throw StateError('Log sync failed: $error');
   }
 }
 
@@ -391,6 +441,17 @@ class _SessionLogViewState extends State<SessionLogView> {
   final _searchCtrl = TextEditingController();
   String _query = '';
   String? _expandedId;
+  String? _syncError;
+  StreamSubscription<User?>? _authChanges;
+
+  Future<void> _sync(Future<void> Function() action) async {
+    try {
+      await action();
+      if (mounted) setState(() => _syncError = null);
+    } catch (error) {
+      if (mounted) setState(() => _syncError = 'Log sync failed: $error');
+    }
+  }
 
   static const _tabLabels = ['RULES', 'CAST', 'PLACES', 'LOG', 'NOTES'];
 
@@ -398,6 +459,14 @@ class _SessionLogViewState extends State<SessionLogView> {
   void initState() {
     super.initState();
     widget.log.addListener(_onLogChanged);
+    if (widget.log.isSecure) {
+      _authChanges = FirebaseAuth.instance.authStateChanges().listen(
+        (_) { if (mounted) setState(() {}); },
+        onError: (Object error) {
+          if (mounted) setState(() => _syncError = 'Could not monitor account: $error');
+        },
+      );
+    }
     _searchCtrl.addListener(() {
       setState(() => _query = _searchCtrl.text.trim().toLowerCase());
     });
@@ -406,6 +475,7 @@ class _SessionLogViewState extends State<SessionLogView> {
   @override
   void dispose() {
     widget.log.removeListener(_onLogChanged);
+    _authChanges?.cancel();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -448,7 +518,7 @@ class _SessionLogViewState extends State<SessionLogView> {
       builder: (_) => _AddEntryDialog(type: defaultType),
     );
     if (result == null) return;
-    await _commit(result);
+    await _sync(() => _commit(result));
   }
 
   LogEntryType _tabToType(int tab) {
@@ -498,7 +568,7 @@ class _SessionLogViewState extends State<SessionLogView> {
       ),
     );
     if (result == null) return;
-    await widget.log.update(
+    await _sync(() => widget.log.update(
       LogEntry(
         id: e.id,
         type: result.type,
@@ -512,7 +582,7 @@ class _SessionLogViewState extends State<SessionLogView> {
         characterData: e.characterData,
         worldData: e.worldData,
       ),
-    );
+    ));
   }
 
   Future<void> _deleteEntry(LogEntry e) async {
@@ -599,13 +669,15 @@ class _SessionLogViewState extends State<SessionLogView> {
       ),
     );
     if (confirm == true) {
-      await widget.log.remove(e.id);
-      await widget.log.deleteFromCloud(e.id);
+      await _sync(() => widget.log.remove(e.id));
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.log.isAccessible) {
+      return const Center(child: Text('Account locked. Close this log.'));
+    }
     final mq = MediaQuery.of(context);
     return Container(
       constraints: widget.isSidebar
@@ -644,6 +716,12 @@ class _SessionLogViewState extends State<SessionLogView> {
                   ),
                 ),
                 const Spacer(),
+                if (widget.log.isSecure)
+                  IconButton(
+                    tooltip: 'Refresh shared log',
+                    onPressed: () => _sync(widget.log.syncFromCloud),
+                    icon: const Icon(Icons.refresh, color: cSmoke, size: 18),
+                  ),
                 if (!widget.isSidebar)
                   GestureDetector(
                     onTap: () => Navigator.pop(context),
@@ -652,6 +730,16 @@ class _SessionLogViewState extends State<SessionLogView> {
               ],
             ),
           ),
+          if (_syncError != null)
+            Column(children: [
+              Text(_syncError!, style: const TextStyle(color: cEmber)),
+              TextButton(
+                onPressed: () => _sync(widget.log.hasConflict
+                    ? widget.log.keepConflictAsCopy
+                    : widget.log.syncFromCloud),
+                child: Text(widget.log.hasConflict ? 'Keep both versions' : 'Retry'),
+              ),
+            ]),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
             child: TextField(
@@ -870,7 +958,7 @@ class _SessionLogViewState extends State<SessionLogView> {
       ),
     );
     if (picked == null) return;
-    await widget.log.setCustomTag(e, picked.isEmpty ? null : picked);
+    await _sync(() => widget.log.setCustomTag(e, picked.isEmpty ? null : picked));
   }
 
   Widget _buildEmpty() {
@@ -1621,23 +1709,26 @@ class _AddFromSelectionDialogState extends State<_AddFromSelectionDialog> {
     final body = widget.selectedText.trim();
     if (title.isEmpty) return;
 
-    switch (_type) {
-      case LogEntryType.rule:
-        await widget.log.addRule(title, body);
-        break;
-      case LogEntryType.character:
-        await widget.log.addCharacter(title, body, _role);
-        break;
-      case LogEntryType.location:
-        await widget.log.addLocation(title, body);
-        break;
-      case LogEntryType.event:
-      case LogEntryType.note:
-        await widget.log.addNote(title, body);
-        break;
+    try {
+      switch (_type) {
+        case LogEntryType.rule:
+          await widget.log.addRule(title, body);
+          break;
+        case LogEntryType.character:
+          await widget.log.addCharacter(title, body, _role);
+          break;
+        case LogEntryType.location:
+          await widget.log.addLocation(title, body);
+          break;
+        case LogEntryType.event:
+        case LogEntryType.note:
+          await widget.log.addNote(title, body);
+          break;
+      }
+      if (mounted) Navigator.pop(context);
+    } catch (error) {
+      if (mounted) Navigator.pop(context, error);
     }
-
-    if (mounted) Navigator.pop(context);
   }
 
   @override

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_quill/flutter_quill.dart';
@@ -7,11 +8,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../theme.dart';
 import '../widgets/colour_picker.dart';
+import '../widgets/private_image.dart';
 import '../settings.dart';
 import '../models/world.dart';
 import '../services/sandbox_sync.dart';
 import 'sandbox_screen.dart';
 import '../services/auth_service.dart';
+import '../services/private_library.dart';
 import '../widgets/card_frame.dart';
 import '../widgets/holo_card_v2.dart';
 import 'package:pdf/pdf.dart';
@@ -80,6 +83,10 @@ class DiaryStorage {
   static const _reminderMinKey = 'diary_reminder_min';
   static const _streakKey = 'diary_streak';
   static const _lastWrittenKey = 'diary_last_written';
+  static String _key(String key) {
+    final uid = AuthService().secureAccount?.uid;
+    return uid == null ? key : '${key}_v2_$uid';
+  }
 
   // ── Local ──
   static Future<List<DiaryEntry>> loadEntries() async {
@@ -112,36 +119,36 @@ class DiaryStorage {
 
   static Future<bool> getReminderEnabled() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(_reminderKey) ?? false;
+    return prefs.getBool(_key(_reminderKey)) ?? false;
   }
 
   static Future<TimeOfDay> getReminderTime() async {
     final prefs = await SharedPreferences.getInstance();
     return TimeOfDay(
-      hour: (prefs.getInt(_reminderHourKey) ?? 20).clamp(0, 23),
-      minute: (prefs.getInt(_reminderMinKey) ?? 0).clamp(0, 59),
+      hour: (prefs.getInt(_key(_reminderHourKey)) ?? 20).clamp(0, 23),
+      minute: (prefs.getInt(_key(_reminderMinKey)) ?? 0).clamp(0, 59),
     );
   }
 
   static Future<void> saveReminder(bool enabled, TimeOfDay time) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_reminderKey, enabled);
-    await prefs.setInt(_reminderHourKey, time.hour);
-    await prefs.setInt(_reminderMinKey, time.minute);
+    await prefs.setBool(_key(_reminderKey), enabled);
+    await prefs.setInt(_key(_reminderHourKey), time.hour);
+    await prefs.setInt(_key(_reminderMinKey), time.minute);
   }
 
   static Future<int> getStreak() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getInt(_streakKey) ?? 0;
+    return prefs.getInt(_key(_streakKey)) ?? 0;
   }
 
   static Future<void> recordWrite() async {
     final prefs = await SharedPreferences.getInstance();
     final today = DateTime.now();
     final todayStr = '${today.year}-${today.month}-${today.day}';
-    final lastStr = prefs.getString(_lastWrittenKey);
+    final lastStr = prefs.getString(_key(_lastWrittenKey));
     if (lastStr == todayStr) return; // already written today
-    int streak = prefs.getInt(_streakKey) ?? 0;
+    int streak = prefs.getInt(_key(_streakKey)) ?? 0;
     if (lastStr != null) {
       final last = DateTime.tryParse(lastStr);
       if (last == null) {
@@ -153,8 +160,8 @@ class DiaryStorage {
     } else {
       streak = 1;
     }
-    await prefs.setInt(_streakKey, streak);
-    await prefs.setString(_lastWrittenKey, todayStr);
+    await prefs.setInt(_key(_streakKey), streak);
+    await prefs.setString(_key(_lastWrittenKey), todayStr);
   }
 
   // ── Firestore sync ──
@@ -378,14 +385,39 @@ class _DiaryScreenState extends State<DiaryScreen> {
   TimeOfDay _reminderTime = const TimeOfDay(hour: 20, minute: 0);
   int _streak = 0;
   final _auth = AuthService();
+  late final PrivateLibrary? _library;
+  late final String? _accountUid;
+  String? _loadError;
   String? _currentFolderId; 
   final List<CharacterEntry> _allChars = [];
 
     @override
   void initState() {
     super.initState();
+    _accountUid = _auth.secureAccount?.uid;
+    _library = _auth.secureAccount == null ? null : PrivateLibrary('diary');
     appSettings.addListener(_onSettingsChanged);
     _loadAll();
+    if (_library != null) _loadLinkedCharacters();
+  }
+
+  Future<void> _loadLinkedCharacters() async {
+    try {
+      final characters = await PrivateLibrary('characters').load();
+      if (mounted) {
+        setState(() {
+          _allChars
+            ..clear()
+            ..addAll(characters.map(CharacterEntry.fromJson));
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load linked characters: $error')),
+        );
+      }
+    }
   }
 
   void _onSettingsChanged() {
@@ -399,6 +431,29 @@ class _DiaryScreenState extends State<DiaryScreen> {
   }
 
   Future<void> _loadAll() async {
+    if (_library != null) {
+      try {
+        final entries = await _library.load();
+        final reminderEnabled = await DiaryStorage.getReminderEnabled();
+        final reminderTime = await DiaryStorage.getReminderTime();
+        final streak = await DiaryStorage.getStreak();
+        if (_auth.secureAccount?.uid != _accountUid) {
+          throw StateError('The signed-in account changed.');
+        }
+        if (!mounted) return;
+        setState(() {
+          _entries = entries.map(DiaryEntry.fromJson).toList();
+          _reminderEnabled = reminderEnabled;
+          _reminderTime = reminderTime;
+          _streak = streak;
+          _loadError = null;
+          _loaded = true;
+        });
+      } catch (error) {
+        if (mounted) setState(() => _loadError = '$error');
+      }
+      return;
+    }
     final local = await DiaryStorage.loadEntries();
     final reminderEnabled = await DiaryStorage.getReminderEnabled();
     final reminderTime = await DiaryStorage.getReminderTime();
@@ -435,6 +490,54 @@ class _DiaryScreenState extends State<DiaryScreen> {
       } catch (e) {
         debugPrint('[Diary] syncToFirestore failed: $e');
       }
+    }
+  }
+
+  Future<void> _savePrivate(DiaryEntry entry) async {
+    try {
+      await _library!.save(entry.toJson());
+    } catch (error) {
+      if (mounted) {
+        if (_library?.hasConflict == true) setState(() => _loadError = '$error');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Diary sync failed: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _deletePrivate(String id) async {
+    try {
+      await _library!.delete(id);
+    } catch (error) {
+      if (mounted) {
+        if (_library?.hasConflict == true) setState(() => _loadError = '$error');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Diary sync failed: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _resolveConflict() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Keep both versions?'),
+        content: const Text('Your edits will be saved as a new entry. '
+            'A conflicting deletion will be cancelled.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Keep both')),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    try {
+      await _library!.keepConflictAsCopy();
+      await _loadAll();
+    } catch (error) {
+      if (mounted) setState(() => _loadError = '$error');
     }
   }
 
@@ -542,16 +645,34 @@ class _DiaryScreenState extends State<DiaryScreen> {
   void _deleteEntry(String id) {
     if (!mounted) return;
     setState(() => _entries.removeWhere((e) => e.id == id));
-    _saveEntries();
+    if (_library == null) {
+      _saveEntries();
+    } else {
+      _deletePrivate(id);
+    }
   }
 
   Future<void> _toggleReminder(bool v) async {
-    setState(() => _reminderEnabled = v);
-    await DiaryStorage.saveReminder(v, _reminderTime);
-    if (v) {
-      await scheduleDiaryReminder(_reminderTime);
-    } else {
-      await cancelDiaryReminder();
+    if (v && (kIsWeb || defaultTargetPlatform != TargetPlatform.android)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Diary reminders are not supported on this platform.')),
+      );
+      return;
+    }
+    try {
+      if (v) {
+        await scheduleDiaryReminder(_reminderTime);
+      } else {
+        await cancelDiaryReminder();
+      }
+      await DiaryStorage.saveReminder(v, _reminderTime);
+      if (mounted) setState(() => _reminderEnabled = v);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update diary reminder: $error')),
+        );
+      }
     }
   }
 
@@ -589,7 +710,11 @@ class _DiaryScreenState extends State<DiaryScreen> {
           }
           _entries.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
         });
-        _saveEntries();
+        if (_library == null) {
+          _saveEntries();
+        } else {
+          _savePrivate(updated);
+        }
         DiaryStorage.recordWrite().then((_) async {
           final s = await DiaryStorage.getStreak();
           if (mounted) setState(() => _streak = s);
@@ -638,7 +763,11 @@ class _DiaryScreenState extends State<DiaryScreen> {
     // 3. Save and Open
     if (!mounted) return;
     setState(() => _entries.insert(0, newEntry));
-    _saveEntries();
+    if (_library == null) {
+      _saveEntries();
+    } else {
+      _savePrivate(newEntry);
+    }
     _openEntry(newEntry);
   }
 
@@ -712,7 +841,20 @@ class _DiaryScreenState extends State<DiaryScreen> {
       // Entries list
             // Entries list
             Expanded(
-        child: !_loaded
+        child: _loadError != null
+            ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text('Could not load diary: $_loadError'),
+                TextButton(onPressed: () {
+                  setState(() {
+                    _loadError = null;
+                    _loaded = false;
+                  });
+                  _loadAll();
+                }, child: const Text('Retry')),
+                if (_library?.hasConflict == true)
+                  TextButton(onPressed: _resolveConflict, child: const Text('Keep both versions')),
+              ]))
+            : !_loaded
             ? const Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 1.5, color: cSmoke)))
             : _entries.where((e) => e.parentId == _currentFolderId).isEmpty
                 ? _emptyState()
@@ -802,7 +944,7 @@ class _DiaryScreenState extends State<DiaryScreen> {
 
       // New Entry button
       GestureDetector(
-        onTap: _newEntry,
+        onTap: _loaded && _loadError == null ? _newEntry : null,
         child: Container(
           margin: const EdgeInsets.all(16),
           padding: const EdgeInsets.symmetric(vertical: 16),
@@ -886,9 +1028,9 @@ class _DiaryCard extends StatelessWidget {
                     children: [
                       // Background Image or Gradient
                       if (entry.coverImageUrl != null && entry.coverImageUrl!.isNotEmpty)
-                        Image.network(entry.coverImageUrl!, fit: BoxFit.cover, errorBuilder: (_, _, _) => const SizedBox())
+                        PrivateImage(entry.coverImageUrl!, fit: BoxFit.cover)
                       else if (entry.isFolder && linkedChars.isNotEmpty && linkedChars.first.avatarUrl != null)
-                        Image.network(linkedChars.first.avatarUrl!, fit: BoxFit.cover, errorBuilder: (_, _, _) => const SizedBox())
+                        PrivateImage(linkedChars.first.avatarUrl!, fit: BoxFit.cover)
                       else
                         Container(
                           decoration: BoxDecoration(
@@ -1013,14 +1155,11 @@ class _DiaryCard extends StatelessWidget {
                                         decoration: BoxDecoration(
                                           shape: BoxShape.circle,
                                           border: Border.all(color: cInk, width: 1.5),
-                                          image: c.avatarUrl != null 
-                                              ? DecorationImage(image: NetworkImage(c.avatarUrl!), fit: BoxFit.cover)
-                                              : null,
                                           color: c.avatarUrl == null ? c.accentColor : null,
                                         ),
                                         child: c.avatarUrl == null 
                                             ? Center(child: Text(c.name.isNotEmpty ? c.name[0].toUpperCase() : '?', style: const TextStyle(fontSize: 10, color: cVoid)))
-                                            : null,
+                                            : ClipOval(child: PrivateImage(c.avatarUrl!)),
                                       ),
                                     );
                                   }).toList(),
@@ -1076,8 +1215,12 @@ class _NewEntrySetupState extends State<_NewEntrySetup> {
   DiaryMode _mode = DiaryMode.chapters;
   List<CharacterEntry> _allChars = [];
   List<WorldEntry> _allWorlds = [];
+  bool _sandboxLoaded = false;
+  String? _sandboxError;
   final List<String> _selectedCharIds = [];
   final List<String> _selectedWorldIds = [];
+  late final PrivateLibrary? _worldLibrary;
+  late final PrivateLibrary? _characterLibrary;
 
   final _genreCtrl = TextEditingController();
   final _titleCtrl = TextEditingController();
@@ -1090,13 +1233,48 @@ class _NewEntrySetupState extends State<_NewEntrySetup> {
   @override
   void initState() {
     super.initState();
+    final secure = AuthService().secureAccount != null;
+    _worldLibrary = secure ? PrivateLibrary('worlds') : null;
+    _characterLibrary = secure ? PrivateLibrary('characters') : null;
     _loadSandbox();
   }
 
   Future<void> _loadSandbox() async {
-    final chars = await SandboxStorage.loadCharacters();
-    final worlds = await SandboxStorage.loadWorlds();
-    if (mounted) setState(() { _allChars = chars; _allWorlds = worlds; });
+    try {
+      final chars = _characterLibrary == null
+          ? await SandboxStorage.loadCharacters()
+          : (await _characterLibrary.load()).map(CharacterEntry.fromJson).toList();
+      final worlds = _worldLibrary == null
+          ? await SandboxStorage.loadWorlds()
+          : (await _worldLibrary.load()).map(WorldEntry.fromJson).toList();
+      if (mounted) {
+        setState(() {
+          _allChars = chars;
+          _allWorlds = worlds;
+          _sandboxLoaded = true;
+          _sandboxError = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _sandboxError = '$error');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load sandbox: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _saveSandboxItem(PrivateLibrary library, Map<String, dynamic> data) async {
+    try {
+      await library.save(data);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Sandbox sync failed: $error')),
+        );
+      }
+    }
   }
 
   @override
@@ -1349,6 +1527,10 @@ class _NewEntrySetupState extends State<_NewEntrySetup> {
   // ── Step 2: Characters + worlds ──
   Widget _buildStep2() => Column(crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+    if (_sandboxError != null)
+      TextButton(onPressed: _loadSandbox, child: const Text('Retry loading Sandbox'))
+    else if (!_sandboxLoaded)
+      const Text('Loading Sandbox...', style: TextStyle(color: cSmoke)),
     const Text('CHARACTERS', style: TextStyle(fontFamily: 'monospace',
         fontSize: 9, color: cGold, letterSpacing: 3)),
     const SizedBox(height: 4),
@@ -1387,13 +1569,17 @@ class _NewEntrySetupState extends State<_NewEntrySetup> {
         );
       }),
     GestureDetector(
-      onTap: () => Navigator.of(context)
+      onTap: !_sandboxLoaded ? null : () => Navigator.of(context)
           .push(fadeRoute(CharacterEditorScreen(
             worlds: _allWorlds,
             onSave: (c) {
               setState(() => _allChars.add(c));
-              SandboxStorage.saveCharacters(_allChars);
-              SandboxSync.pushCharacters(_allChars); // Diary chars must also push to cloud, else mobile never sees them
+              if (_characterLibrary == null) {
+                SandboxStorage.saveCharacters(_allChars);
+                SandboxSync.pushCharacters(_allChars);
+              } else {
+                _saveSandboxItem(_characterLibrary, c.toJson());
+              }
             },
           ))),
       child: Container(
@@ -1444,12 +1630,16 @@ class _NewEntrySetupState extends State<_NewEntrySetup> {
         );
       }),
     GestureDetector(
-      onTap: () => Navigator.of(context)
+      onTap: !_sandboxLoaded ? null : () => Navigator.of(context)
           .push(fadeRoute(WorldEditorScreen(
             onSave: (w) {
               setState(() => _allWorlds.add(w));
-              SandboxStorage.saveWorlds(_allWorlds);
-              SandboxSync.pushWorlds(_allWorlds);
+              if (_worldLibrary == null) {
+                SandboxStorage.saveWorlds(_allWorlds);
+                SandboxSync.pushWorlds(_allWorlds);
+              } else {
+                _saveSandboxItem(_worldLibrary, w.toJson());
+              }
             },
           ))),
       child: Container(
@@ -1485,12 +1675,14 @@ class _EntryScreen extends StatefulWidget {
 
 class _EntryScreenState extends State<_EntryScreen> {
   late DiaryEntry _entry;
+  late final bool _private;
   bool _bookScrollMode = true; // true = scroll, false = page flip
 
   @override
   void initState() {
     super.initState();
     _entry = widget.entry;
+    _private = AuthService().secureAccount != null;
     appSettings.addListener(_onSettingsChanged);
   }
 
@@ -1576,11 +1768,16 @@ class _EntryScreenState extends State<_EntryScreen> {
                       setModalState(() => isUploading = true);
                       try {
                         final bytes = await image.readAsBytes();
-                        final ref = FirebaseStorage.instance
-                            .ref()
-                            .child('diary_covers/${_entry.id}.jpg');
-                        await ref.putData(bytes);
-                        final url = await ref.getDownloadURL();
+                        String url;
+                        if (_private) {
+                          url = await PrivateLibraryImage.upload('diary', _entry.id, bytes);
+                        } else {
+                          final ref = FirebaseStorage.instance
+                              .ref()
+                              .child('diary_covers/${_entry.id}.jpg');
+                          await ref.putData(bytes);
+                          url = await ref.getDownloadURL();
+                        }
 
                         if (!ctx.mounted) return;
                         setModalState(() {
@@ -1700,8 +1897,26 @@ class _EntryScreenState extends State<_EntryScreen> {
 
     void _showLinkSelector() async {
     // 1. Load sandbox data
-    final allChars = await SandboxStorage.loadCharacters();
-    final allWorlds = await SandboxStorage.loadWorlds();
+    List<CharacterEntry> allChars;
+    List<WorldEntry> allWorlds;
+    try {
+      if (!_private) {
+        allChars = await SandboxStorage.loadCharacters();
+        allWorlds = await SandboxStorage.loadWorlds();
+      } else {
+        allChars = (await PrivateLibrary('characters').load())
+            .map(CharacterEntry.fromJson).toList();
+        allWorlds = (await PrivateLibrary('worlds').load())
+            .map(WorldEntry.fromJson).toList();
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load sandbox: $error')),
+        );
+      }
+      return;
+    }
 
     if (!mounted) return;
 

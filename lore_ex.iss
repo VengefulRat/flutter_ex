@@ -1,3 +1,7 @@
+#ifndef MyAppVersion
+  #define MyAppVersion "9.1.1"
+#endif
+
 [Setup]
 SetupIconFile=assets\installer\lore_icon.ico
 WizardImageFile=assets\installer\WizardImage.bmp
@@ -6,7 +10,7 @@ WizardImageStretch=no
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 AppName=Lore Ex
-AppVersion=8.4.3
+AppVersion={#MyAppVersion}
 DefaultDirName={autopf}\Lore Ex
 DefaultGroupName=Lore Ex
 OutputDir=installer-output

@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
 const project = 'demo-lore-migration';
-const base = `http://127.0.0.1:18764/v1/projects/${project}/databases/(default)/documents`;
+const host = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:18764';
+const base = `http://${host}/v1/projects/${project}/databases/(default)/documents`;
 const documentPrefix = `projects/${project}/databases/(default)/documents/`;
 
 function token(uid, provider = 'password', authAgeSeconds = 0) {
@@ -18,6 +19,7 @@ function token(uid, provider = 'password', authAgeSeconds = 0) {
     iat: now,
     exp: now + 3600,
     auth_time: now - authAgeSeconds,
+    email_verified: true,
     firebase: { sign_in_provider: provider, identities: {} },
   })}.`;
 }
@@ -75,7 +77,10 @@ async function adminCommit(writes) {
 
 function registration(uid, code, discoverable = true) {
   return [
-    write(`accounts_v2/${uid}`, { code }),
+    write(`accounts_v2/${uid}`, {
+      code,
+      ...(process.env.LORE_BACKEND_RULES === '1' ? { verifiedEmailAtCreation: true } : {}),
+    }),
     write(`profiles_v2/${code}`, {
       uid,
       code,
@@ -90,6 +95,22 @@ function registration(uid, code, discoverable = true) {
 function expectStatus(result, expected) {
   assert.equal(result.status, expected, result.text);
 }
+
+test('migration rules do not allow access through legacy collections', async () => {
+  expectStatus(await adminCommit([
+    write('users/LR-ABCD-EFGH', { uid: 'alice' }),
+    write('user_secrets/LR-ABCD-EFGH', { uid: 'alice' }),
+    write('sessions/old-room', { participants: ['LR-ABCD-EFGH'] }),
+  ]), 200);
+  for (const path of [
+    '/users/LR-ABCD-EFGH',
+    '/user_secrets/LR-ABCD-EFGH',
+    '/sessions/old-room',
+  ]) {
+    expectStatus(await request(path, { uid: 'alice' }), 403);
+    expectStatus(await request(path, { uid: 'alice', provider: 'anonymous' }), 403);
+  }
+});
 
 test('new accounts bind a code to one password identity', async () => {
   const alice = registration('alice', 'LR-ABCD-EFGH');
@@ -231,6 +252,28 @@ test('identity public keys are bound atomically and cannot be replaced', async (
   const withoutKey = { ...profile };
   delete withoutKey.publicKey;
   expectStatus(await commit('alice', [write(`profiles_v2/${code}`, withoutKey)]), 403);
+});
+
+test('concurrent identity setup preserves the first key', async () => {
+  const uid = 'identity-race';
+  const code = 'LR-4444-4444';
+  expectStatus(await commit(uid, registration(uid, code, false)), 200);
+  const profile = {
+    uid, code, displayName: uid, displayNameOriginal: uid, isDiscoverable: false,
+  };
+  const keys = [5, 6].map(value => Buffer.alloc(32, value).toString('base64'));
+  const results = await Promise.all(keys.map(publicKey => commit(uid, [
+    write(`profiles_v2/${code}`, { ...profile, publicKey }),
+    write(`private_v2/${uid}/data/identity`, identityData(publicKey)),
+  ])));
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 403]);
+  const winner = keys[results.findIndex(result => result.status === 200)];
+  const savedProfile = await request(`/profiles_v2/${code}`, { uid });
+  const savedIdentity = await request(`/private_v2/${uid}/data/identity`, { uid });
+  expectStatus(savedProfile, 200);
+  expectStatus(savedIdentity, 200);
+  assert.equal(JSON.parse(savedProfile.text).fields.publicKey.stringValue, winner);
+  assert.equal(JSON.parse(savedIdentity.text).fields.publicKey.stringValue, winner);
 });
 
 test('discovery only lists profiles that opt in', async () => {

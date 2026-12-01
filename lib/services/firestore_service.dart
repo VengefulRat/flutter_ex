@@ -1,10 +1,15 @@
 import 'dart:math';
 import 'dart:ui' show Color;
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cryptography/cryptography.dart' show SecretKey, SecretBoxAuthenticationError;
 import '../models/world.dart';
 import 'auth_service.dart';
 import 'crypto_service.dart';
 import 'room_post_writer.dart';
+import 'staged_room_invites.dart';
+import 'staged_room_key_service.dart';
+import 'room_story_cipher.dart';
 import '../settings.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'dart:convert';
@@ -110,7 +115,8 @@ class FirestoreService implements RoomPostWriter {
   // ════════════════════════════════════════
 
   Future<Map<String, dynamic>?> getProfile(String code) async {
-    final doc = await _db.collection('users').doc(code).get();
+    final collection = _auth.secureAccount == null ? 'users' : 'profiles_v2';
+    final doc = await _db.collection(collection).doc(code).get();
     return doc.exists ? doc.data() : null;
   }
 
@@ -135,7 +141,8 @@ class FirestoreService implements RoomPostWriter {
     };
     final safeData = Map<String, dynamic>.from(data)
       ..removeWhere((key, _) => blockedKeys.contains(key));
-    await _db.collection('users').doc(code).update({
+    final collection = _auth.secureAccount == null ? 'users' : 'profiles_v2';
+    await _db.collection(collection).doc(code).update({
       ...safeData,
       'lastSeen': FieldValue.serverTimestamp(),
     });
@@ -167,11 +174,11 @@ class FirestoreService implements RoomPostWriter {
   }) {
     final myCode = _auth.currentCode;
     Query query = _db
-        .collection('users')
+        .collection(_auth.secureAccount == null ? 'users' : 'profiles_v2')
         .where('isDiscoverable', isEqualTo: true)
         .limit(limit);
 
-    if (genre != null && genre.isNotEmpty) {
+    if (genre != null && genre.isNotEmpty && _auth.secureAccount == null) {
       query = query.where('genres', arrayContains: genre);
     }
 
@@ -192,6 +199,18 @@ class FirestoreService implements RoomPostWriter {
     required String message,
     required String genre,
   }) async {
+    final secure = _auth.secureAccount;
+    if (secure != null) {
+      if (message.isNotEmpty) {
+        throw StateError('Messages are not supported in invitations yet.');
+      }
+      await StagedRoomInvites.production(
+        auth: FirebaseAuth.instance,
+        firestore: _db,
+        accountUid: secure.uid,
+      ).send(toCode);
+      return;
+    }
     final fromCode = _auth.currentCode!;
     final fromName = _auth.currentName!;
 
@@ -288,17 +307,92 @@ class FirestoreService implements RoomPostWriter {
 
   Stream<List<Map<String, dynamic>>> mySessions() {
     final code = _auth.currentCode!;
+    final account = _auth.secureAccount;
+    final identity = _auth.secureIdentity;
+    final keys = <String, SecretKey>{};
+    final cards = <String, ({String cipher, String iv, Map<String, dynamic> data})>{};
+    void requireAccount() {
+      if (account == null || identity == null ||
+          _auth.secureAccount?.uid != account.uid ||
+          _auth.secureIdentity != identity ||
+          _auth.firebaseUser?.uid != account.uid) {
+        throw StateError('The signed-in account changed. Unlock it again.');
+      }
+    }
+
     return _db
-        .collection('sessions')
+        .collection(account == null ? 'sessions' : 'sessions_v2')
         .where('participants', arrayContains: code)
         .snapshots()
-        .map(
-          (snap) => snap.docs.map((d) {
+        .asyncMap((snap) async {
+          final result = <Map<String, dynamic>>[];
+          for (final d in snap.docs) {
             final data = d.data();
             data['id'] = d.id;
-            return data;
-          }).toList(),
-        );
+            if (account != null && data.containsKey('cardCipher')) {
+              requireAccount();
+              try {
+                final cipher = data['cardCipher'];
+                final iv = data['cardIv'];
+                final revision = data['cardRevision'];
+                if (cipher is! String || iv is! String ||
+                    revision is! int || revision < 1) {
+                  throw const FormatException('Invalid encrypted story card.');
+                }
+                var card = cards[d.id];
+                if (card == null || card.cipher != cipher || card.iv != iv) {
+                  final key = keys[d.id] ?? await StagedRoomKeyService.production(
+                    auth: FirebaseAuth.instance, firestore: _db,
+                  ).load(sessionId: d.id, identity: identity!);
+                  requireAccount();
+                  keys[d.id] = key;
+                  final decoded = jsonDecode(
+                    await RoomStoryCipher().decrypt(cipher, iv, key),
+                  );
+                  if (decoded is! Map ||
+                      decoded['title'] is! String ||
+                      decoded['summary'] is! String ||
+                      (decoded['backgroundUrl'] != null &&
+                          (decoded['backgroundUrl'] is! String ||
+                           !(decoded['backgroundUrl'] as String).startsWith(
+                             'lore-room-media-v1:${d.id}:',
+                           )))) {
+                    throw const FormatException('Invalid encrypted story card content.');
+                  }
+                  card = (
+                    cipher: cipher,
+                    iv: iv,
+                    data: {
+                      'title': decoded['title'],
+                      'summary': decoded['summary'],
+                      'backgroundUrl': decoded['backgroundUrl'],
+                    },
+                  );
+                  cards[d.id] = card;
+                }
+                data.addAll(card.data);
+              } on FirebaseException catch (error) {
+                requireAccount();
+                data['cardError'] = error.message ?? error.code;
+              } on FormatException catch (error) {
+                requireAccount();
+                data['cardError'] = error.message;
+              } on SecretBoxAuthenticationError {
+                requireAccount();
+                data['cardError'] = 'The card could not be decrypted.';
+              } on StateError catch (error) {
+                requireAccount();
+                data['cardError'] = error.message;
+              }
+            } else if (account != null &&
+                (data.containsKey('cardIv') || data.containsKey('cardRevision'))) {
+              data['cardError'] = 'Incomplete encrypted story card.';
+            }
+            result.add(data);
+          }
+          if (account != null) requireAccount();
+          return result;
+        });
   }
 
   /// Sets or clears the session title. Empty string removes the title.
@@ -761,11 +855,12 @@ class FirestoreService implements RoomPostWriter {
 
   Stream<List<Map<String, dynamic>>> myNotifications() {
     final code = _auth.currentCode!;
-    return _db
-        .collection('notifications')
-        .where('toCode', isEqualTo: code)
-        .orderBy('createdAt', descending: true)
-        .limit(50)
+    final secure = _auth.secureAccount != null;
+    Query<Map<String, dynamic>> query = _db
+        .collection(secure ? 'notifications_v2' : 'notifications')
+        .where('toCode', isEqualTo: code);
+    if (!secure) query = query.orderBy('createdAt', descending: true).limit(50);
+    return query
         .snapshots()
         .map((snap) {
           final all = snap.docs.map((d) {
@@ -773,6 +868,16 @@ class FirestoreService implements RoomPostWriter {
             data['id'] = d.id;
             return data;
           }).toList();
+          if (secure) {
+            all.sort((a, b) {
+              final left = a['createdAt'];
+              final right = b['createdAt'];
+              if (left is! Timestamp || right is! Timestamp) {
+                throw const FormatException('Notification timestamp is invalid.');
+              }
+              return right.compareTo(left);
+            });
+          }
 
           // Filter based on the user's Alert Settings
           return all.where((n) {
@@ -790,12 +895,13 @@ class FirestoreService implements RoomPostWriter {
             if (type == 'security_warning') return true;
 
             return true;
-          }).toList();
+          }).take(50).toList();
         });
   }
 
   Future<void> markNotificationRead(String notifId) async {
-    await _db.collection('notifications').doc(notifId).update({'read': true});
+    final collection = _auth.secureAccount == null ? 'notifications' : 'notifications_v2';
+    await _db.collection(collection).doc(notifId).update({'read': true});
   }
 
   /// Returns the other participant's code, or null if the session has
@@ -1016,7 +1122,7 @@ class FirestoreService implements RoomPostWriter {
           final result = <String, StatBlock>{};
           for (final doc in snap.docs) {
             try {
-              result[doc.id] = _statBlockFromMap(doc.data());
+              result[doc.id] = statBlockFromMap(doc.data());
             } catch (e) {
               print('[sessionStats] failed to parse ${doc.id}: $e');
             }
@@ -1041,7 +1147,7 @@ class FirestoreService implements RoomPostWriter {
       } catch (_) {}
     } else {
       try {
-        await ref.set(_statBlockToMap(block));
+        await ref.set(statBlockToMap(block));
         print(
           '[stats] wrote ${block.stats.length} stats for $code '
           'in session $sessionId',
@@ -1053,7 +1159,7 @@ class FirestoreService implements RoomPostWriter {
     }
   }
 
-  Map<String, dynamic> _statBlockToMap(StatBlock block) => {
+  Map<String, dynamic> statBlockToMap(StatBlock block, {bool includeUpdatedAt = true}) => {
     'name': block.name,
     'useTiles': block.useTiles,
     'stats': block.stats
@@ -1069,10 +1175,10 @@ class FirestoreService implements RoomPostWriter {
           },
         )
         .toList(),
-    'updatedAt': FieldValue.serverTimestamp(),
+    if (includeUpdatedAt) 'updatedAt': FieldValue.serverTimestamp(),
   };
 
-  StatBlock _statBlockFromMap(Map<String, dynamic> data) {
+  StatBlock statBlockFromMap(Map<String, dynamic> data) {
     final list = (data['stats'] as List<dynamic>? ?? []);
     return StatBlock(
       name: data['name'] as String? ?? 'Stats',
@@ -1136,7 +1242,8 @@ class FirestoreService implements RoomPostWriter {
 
   Future<void> deleteNotification(String notifId) async {
     try {
-      await _db.collection('notifications').doc(notifId).delete();
+      final collection = _auth.secureAccount == null ? 'notifications' : 'notifications_v2';
+      await _db.collection(collection).doc(notifId).delete();
     } catch (e) {
       print('[deleteNotification] failed: $e');
     }
@@ -1145,7 +1252,7 @@ class FirestoreService implements RoomPostWriter {
   Future<void> markAllNotificationsRead(String code) async {
     try {
       final snap = await _db
-          .collection('notifications')
+          .collection(_auth.secureAccount == null ? 'notifications' : 'notifications_v2')
           .where('toCode', isEqualTo: code)
           .where('read', isEqualTo: false)
           .get();
@@ -1165,7 +1272,43 @@ class FirestoreService implements RoomPostWriter {
     required String title,
     required String summary,
     String? backgroundUrl,
+    int cardRevision = 0,
   }) async {
+    final account = _auth.secureAccount;
+    if (account != null) {
+      final identity = _auth.secureIdentity;
+      if (identity == null || _auth.firebaseUser?.uid != account.uid) {
+        throw StateError('Unlock your account again before editing this card.');
+      }
+      if (cardRevision < 0 ||
+          (backgroundUrl != null &&
+              !backgroundUrl.startsWith('lore-room-media-v1:$sessionId:'))) {
+        throw StateError('Invalid story card data.');
+      }
+      final key = await StagedRoomKeyService.production(
+        auth: FirebaseAuth.instance, firestore: _db,
+      ).getOrCreate(sessionId: sessionId, identity: identity);
+      final encrypted = await RoomStoryCipher().encrypt(
+        jsonEncode({'title': title, 'summary': summary, 'backgroundUrl': backgroundUrl}),
+        key,
+      );
+      if (_auth.secureAccount?.uid != account.uid ||
+          _auth.secureIdentity != identity ||
+          _auth.firebaseUser?.uid != account.uid) {
+        throw StateError('The signed-in account changed. Unlock it again.');
+      }
+      await _db.collection('sessions_v2').doc(sessionId).update({
+        'cardCipher': encrypted['cipher'],
+        'cardIv': encrypted['iv'],
+        'cardRevision': cardRevision + 1,
+      });
+      if (_auth.secureAccount?.uid != account.uid ||
+          _auth.secureIdentity != identity ||
+          _auth.firebaseUser?.uid != account.uid) {
+        throw StateError('The signed-in account changed. Unlock it again.');
+      }
+      return;
+    }
     final data = <String, dynamic>{
       'title': title,
       'summary': summary,

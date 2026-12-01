@@ -7,25 +7,42 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'crypto_service.dart';
+import 'account_service.dart';
+import 'staged_device_unlock.dart';
 import 'user_code.dart';
 import '../models/world.dart';
 import '../settings.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 
 class AuthService {
   static final AuthService _instance = AuthService._internal();
   factory AuthService() => _instance;
-  AuthService._internal();
+  AuthService._internal()
+      : _auth = FirebaseAuth.instance,
+        _db = FirebaseFirestore.instance,
+        _crypto = CryptoService();
 
-  final FirebaseAuth _auth = FirebaseAuth.instance;
-  final FirebaseFirestore _db = FirebaseFirestore.instance;
+  @visibleForTesting
+  AuthService.forTesting({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+    CryptoService? crypto,
+  }) : _auth = auth,
+       _db = firestore,
+       _crypto = crypto ?? CryptoService();
+
+  final FirebaseAuth _auth;
+  final FirebaseFirestore _db;
+  final CryptoService _crypto;
 
   static const _codeKey        = 'lore_user_code';
   static const _nameKey        = 'lore_user_name';
+  static const _uidKey         = 'lore_firebase_uid';
   static const _pinHashKey     = 'lore_pin_hash';
   static const _pinSaltKey     = 'lore_pin_salt';
   static const _pinVersionKey  = 'lore_pin_version';
   static const _pinLengthKey   = 'lore_pin_length';
+  static const _pinOwnerKey    = 'lore_pin_owner';
   static const _lockModeKey    = 'lore_lock_mode';
   static const _lockTimingKey  = 'lore_lock_timing';
   static const _bgTimestampKey = 'lore_bg_timestamp';
@@ -54,11 +71,33 @@ class AuthService {
 
   String? _cachedCode;
   String? _cachedName;
+  Account? _secureAccount;
+  crypto.SimpleKeyPair? _secureIdentity;
 
   String? get currentCode => _cachedCode;
   String? get currentName => _cachedName;
+  Account? get secureAccount => _secureAccount;
+  crypto.SimpleKeyPair? get secureIdentity => _secureIdentity;
   User? get firebaseUser => _auth.currentUser;
   bool get isLoggedIn => _auth.currentUser != null && _cachedCode != null;
+
+  void activateAccount(Account account, crypto.SimpleKeyPair identity) {
+    final user = _auth.currentUser;
+    if (user == null || user.isAnonymous || user.uid != account.uid) {
+      throw StateError('The signed-in account changed. Sign in again.');
+    }
+    _secureAccount = account;
+    _secureIdentity = identity;
+    _cachedCode = account.code;
+    _cachedName = account.name;
+  }
+
+  void clearSecureAccount() {
+    _secureAccount = null;
+    _secureIdentity = null;
+    _cachedCode = null;
+    _cachedName = null;
+  }
 
   final _pbkdf2 = crypto.Pbkdf2(
     macAlgorithm: crypto.Hmac.sha256(),
@@ -158,54 +197,7 @@ class AuthService {
 
       final doc = await _db.collection('users').doc(clean).get();
       if (!doc.exists) return LoginResult.error('Code not found. Check and try again.');
-
-      final data = doc.data() ?? {};
-      final uid = _auth.currentUser!.uid;
-      
-      // --- MIGRATION LOGIC ---
-      final secretDoc = await _db.collection('user_secrets').doc(clean).get();
-      if (!secretDoc.exists) {
-        // Migrate existing user to new collection
-        await _db.collection('user_secrets').doc(clean).set({
-          'uid': uid,
-          'deviceLocked': data['deviceLocked'] ?? false,
-          'transferRequestedAt': data['transferRequestedAt'],
-          'sessionVersions': data['sessionVersions'] ?? {},
-          'pinHash': data['pinHash'],
-          'pinSalt': data['pinSalt'],
-          'pinHashVersion': data['pinHashVersion'],
-          'pinLength': data['pinLength'],
-          'pinAttempts': data['pinAttempts'] ?? 0,
-          'pinLockedUntil': data['pinLockedUntil'],
-          'encryptedPrivateKey': data['encryptedPrivateKey'],
-          'privateKeySalt': data['privateKeySalt'],
-          'privateKeyIv': data['privateKeyIv'],
-        });
-      } else {
-        // Ensure the UID is updated so this device has write access
-        await _db.collection('user_secrets').doc(clean).update({'uid': uid});
-      }
-
-      final secrets = (await _db.collection('user_secrets').doc(clean).get()).data() ?? {};
-      final locked = secrets['deviceLocked'] as bool? ?? false;
-      final transferPending = secrets['transferRequestedAt'] != null;
-
-      if (locked || transferPending) return LoginResult.deviceLocked();
-
-      final newVersion = DateTime.now().millisecondsSinceEpoch;
-      final deviceId = await _deviceId();
-
-      await _db.collection('user_secrets').doc(clean).update({
-        'deviceLocked': true,
-        'sessionVersions.$deviceId': newVersion,
-      });
-      await _db.collection('users').doc(clean).update({'lastSeen': FieldValue.serverTimestamp()});
-
-      final name = data['displayNameOriginal'] as String? ?? '';
-      await _saveLocal(clean, name);
-      await _saveSessionVersion(newVersion);
-      saveFcmToken();
-      return LoginResult.success(clean, name);
+      return LoginResult.needsPin();
     } on FirebaseException catch (e) {
       return LoginResult.error('${e.code}: ${e.message}');
     } catch (e) {
@@ -213,64 +205,7 @@ class AuthService {
     }
   }
 
-  Future<LoginResult> loginWeb(String code) async {
-    try {
-      final clean = code.trim().toUpperCase();
-      if (_auth.currentUser == null) await _auth.signInAnonymously();
-
-      final doc = await _db.collection('users').doc(clean).get();
-      if (!doc.exists) return LoginResult.error('Code not found. Check and try again.');
-
-      final uid = _auth.currentUser!.uid;
-      
-      // --- MIGRATION LOGIC (Same as above) ---
-      final secretDoc = await _db.collection('user_secrets').doc(clean).get();
-      if (!secretDoc.exists) {
-        final data = doc.data() ?? {};
-        await _db.collection('user_secrets').doc(clean).set({
-          'uid': uid,
-          'deviceLocked': data['deviceLocked'] ?? false,
-          'transferRequestedAt': data['transferRequestedAt'],
-          'sessionVersions': data['sessionVersions'] ?? {},
-          'pinHash': data['pinHash'],
-          'pinSalt': data['pinSalt'],
-          'pinHashVersion': data['pinHashVersion'],
-          'pinLength': data['pinLength'],
-          'pinAttempts': data['pinAttempts'] ?? 0,
-          'pinLockedUntil': data['pinLockedUntil'],
-          'encryptedPrivateKey': data['encryptedPrivateKey'],
-          'privateKeySalt': data['privateKeySalt'],
-          'privateKeyIv': data['privateKeyIv'],
-        });
-      } else {
-        await _db.collection('user_secrets').doc(clean).update({'uid': uid});
-      }
-
-      final secrets = (await _db.collection('user_secrets').doc(clean).get()).data() ?? {};
-      final locked = secrets['deviceLocked'] as bool? ?? false;
-      final transferPending = secrets['transferRequestedAt'] != null;
-
-      if (locked || transferPending) return LoginResult.deviceLocked();
-
-      final name = doc.data()?['displayNameOriginal'] as String? ?? '';
-      final newVersion = DateTime.now().millisecondsSinceEpoch;
-      final deviceId = await _deviceId();
-
-      await _db.collection('user_secrets').doc(clean).update({
-        'sessionVersions.$deviceId': newVersion,
-      });
-      await _db.collection('users').doc(clean).update({'lastSeen': FieldValue.serverTimestamp()});
-      
-      await _saveLocal(clean, name);
-      await _saveSessionVersion(newVersion);
-      saveFcmToken();
-      return LoginResult.success(clean, name);
-    } on FirebaseException catch (e) {
-      return LoginResult.error('${e.code}: ${e.message}');
-    } catch (e) {
-      return LoginResult.error('Unexpected error: $e');
-    }
-  }
+  Future<LoginResult> loginWeb(String code) => login(code);
 
   Future<void> _saveSessionVersion(int? version) async {
     if (version == null) return;
@@ -343,13 +278,17 @@ class AuthService {
     final code = prefs.getString(_codeKey);
     final name = prefs.getString(_nameKey);
     if (code == null || name == null) return false;
-    if (_auth.currentUser == null) {
-      try {
-        await _auth.signInAnonymously();
-      } catch (_) {
-        return false;
-      }
+    final user = _auth.currentUser;
+    final storedUid = prefs.getString(_uidKey);
+    if (user == null || (storedUid != null && storedUid != user.uid)) {
+      await prefs.remove(_codeKey);
+      await prefs.remove(_nameKey);
+      await prefs.remove(_uidKey);
+      _cachedCode = null;
+      _cachedName = null;
+      return false;
     }
+    if (storedUid == null) await prefs.setString(_uidKey, user.uid);
     _cachedCode = code;
     _cachedName = name;
     saveFcmToken();
@@ -377,13 +316,22 @@ class AuthService {
   }
 
   Future<void> signOut() async {
+    final secure = _secureAccount != null;
+    if (secure && !kIsWeb) {
+      await StagedDeviceUnlock.production(
+        auth: _auth,
+        firestore: _db,
+      ).clear();
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_codeKey);
     await prefs.remove(_nameKey);
+    await prefs.remove(_uidKey);
     await prefs.remove(_pinHashKey);
     await prefs.remove(_pinSaltKey);
     await prefs.remove(_pinVersionKey);
     await prefs.remove(_pinLengthKey);
+    await prefs.remove(_pinOwnerKey);
     await prefs.remove(_lockModeKey);
     await prefs.remove(_lockTimingKey);
     await prefs.remove(_mobileSessionKey);
@@ -394,7 +342,7 @@ class AuthService {
     await prefs.remove(_lockAttemptsTsKey);
 
     final code = _cachedCode;
-    if (code != null) {
+    if (code != null && !secure) {
       try {
         final deviceId = await _deviceId();
         final doc = await _db.collection('user_secrets').doc(code).get();
@@ -411,8 +359,10 @@ class AuthService {
     }
     _cachedCode = null;
     _cachedName = null;
+    _secureAccount = null;
+    _secureIdentity = null;
     CryptoService().lock();
-    await SandboxStorage.clear();
+    if (!secure) await SandboxStorage.clear();
     await appSettings.resetForSignOut();
     await _auth.signOut();
   }
@@ -444,11 +394,7 @@ class AuthService {
       }
     }
 
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_pinHashKey, hash);
-    await prefs.setString(_pinSaltKey, saltB64);
-    await prefs.setString(_pinVersionKey, 'pbkdf2');
-    await prefs.setInt(_pinLengthKey, pin.length);
+    await _saveLocalPin(pin, hash, saltB64, code);
 
     if (code != null) {
       await _db.collection('user_secrets').doc(code).update({
@@ -464,6 +410,8 @@ class AuthService {
 
   Future<bool> verifyPin(String pin) async {
     final prefs = await SharedPreferences.getInstance();
+    final owner = prefs.getString(_pinOwnerKey);
+    if (owner != null && owner != _cachedCode) return false;
     final stored = prefs.getString(_pinHashKey);
     if (stored == null) return false;
     final version = prefs.getString(_pinVersionKey) ?? 'sha256';
@@ -490,6 +438,7 @@ class AuthService {
     await prefs.remove(_pinSaltKey);
     await prefs.remove(_pinVersionKey);
     await prefs.remove(_pinLengthKey);
+    await prefs.remove(_pinOwnerKey);
     final code = _cachedCode;
     if (code != null) {
       await _db.collection('user_secrets').doc(code).update({
@@ -505,7 +454,12 @@ class AuthService {
   Future<PinVerifyResult> verifyPinRemote(String code, String pin) async {
     if (_auth.currentUser == null) await _auth.signInAnonymously();
 
-    final doc = await _db.collection('user_secrets').doc(code).get();
+    var pinRef = _db.collection('user_secrets').doc(code);
+    var doc = await pinRef.get();
+    if (!doc.exists) {
+      pinRef = _db.collection('users').doc(code);
+      doc = await pinRef.get();
+    }
     if (!doc.exists) return PinVerifyResult(success: false, error: 'Account not found.');
     final data = doc.data()!;
 
@@ -544,11 +498,7 @@ class AuthService {
         await _notifySecurity(code, 'Failed PIN attempts on your account', '$newAttempts failed attempts. The account locks after $maxPinAttempts.');
       }
 
-      try {
-        await _db.collection('user_secrets').doc(code).update(update);
-      } catch (e) {
-        print('[verifyPinRemote] attempt-write failed: $e');
-      }
+      await pinRef.update(update);
 
       return PinVerifyResult(success: false, attemptsRemaining: willLock ? 0 : maxPinAttempts - newAttempts, error: willLock ? 'Account locked.' : 'Incorrect PIN.');
     }
@@ -561,18 +511,19 @@ class AuthService {
       update['pinSalt'] = base64.encode(newSalt);
       update['pinHashVersion'] = 'pbkdf2';
     }
-    try {
-      await _db.collection('user_secrets').doc(code).update(update);
-    } catch (e) {
-      print('[verifyPinRemote] success-write failed: $e');
-    }
+    await pinRef.update(update);
     return PinVerifyResult(success: true, attemptsRemaining: maxPinAttempts);
   }
 
   Future<LoginResult> completeLoginWithPin({required String code, required String pin}) async {
+    var unlockedIdentity = false;
     try {
       if (_auth.currentUser == null) await _auth.signInAnonymously();
       final clean = code.trim().toUpperCase();
+      if (_cachedCode != null && _cachedCode != clean) {
+        return LoginResult.error('Sign out before switching accounts.');
+      }
+      final uid = _auth.currentUser!.uid;
       final verification = await verifyPinRemote(clean, pin);
 
       if (verification.isLocked) return LoginResult.error(verification.error ?? 'Account locked.');
@@ -582,28 +533,92 @@ class AuthService {
         return LoginResult.error(remaining > 0 ? '$base $remaining attempt${remaining == 1 ? '' : 's'} remaining.' : base);
       }
 
-      final uid = _auth.currentUser!.uid;
+      if (_auth.currentUser?.uid != uid) {
+        return LoginResult.error('The signed-in account changed. Try again.');
+      }
+      final unlocked = await _crypto.unlockPrivateKey(
+        userCode: clean,
+        pin: pin,
+      );
+      if (!unlocked) {
+        return LoginResult.error('Could not unlock your stories with that PIN.');
+      }
+      unlockedIdentity = true;
+      if (_auth.currentUser?.uid != uid) {
+        _crypto.lock();
+        return LoginResult.error('The signed-in account changed. Try again.');
+      }
       final newVersion = DateTime.now().millisecondsSinceEpoch;
       final deviceId = await _deviceId();
-      
-      await _db.collection('user_secrets').doc(clean).update({
-        'uid': uid,
-        'deviceLocked': true,
-        'transferRequestedAt': FieldValue.delete(),
-        'sessionVersions.$deviceId': newVersion,
+
+      final secretRef = _db.collection('user_secrets').doc(clean);
+      final userRef = _db.collection('users').doc(clean);
+      final transactionError = await _db.runTransaction<StateError?>((transaction) async {
+        final secret = await transaction.get(secretRef);
+        if (secret.exists) {
+          transaction.update(secretRef, {
+            'uid': uid,
+            'deviceLocked': true,
+            'transferRequestedAt': FieldValue.delete(),
+            'sessionVersions.$deviceId': newVersion,
+          });
+        } else {
+          final user = await transaction.get(userRef);
+          final data = user.data();
+          if (data == null || data['pinHash'] == null) {
+            return StateError('Account PIN data is missing.');
+          }
+          final sessions = data['sessionVersions'];
+          transaction.set(secretRef, {
+            'uid': uid,
+            'deviceLocked': true,
+            'sessionVersions': {
+              if (sessions is Map) ...Map<String, dynamic>.from(sessions),
+              deviceId: newVersion,
+            },
+            'pinHash': data['pinHash'],
+            'pinSalt': data['pinSalt'],
+            'pinHashVersion': data['pinHashVersion'],
+            'pinLength': data['pinLength'],
+            'pinAttempts': data['pinAttempts'] ?? 0,
+            'pinLockedUntil': data['pinLockedUntil'],
+            'encryptedPrivateKey': data['encryptedPrivateKey'],
+            'privateKeySalt': data['privateKeySalt'],
+            'privateKeyIv': data['privateKeyIv'],
+          });
+        }
+        return null;
       });
+      if (transactionError != null) throw transactionError;
+      if (_auth.currentUser?.uid != uid) {
+        _crypto.lock();
+        return LoginResult.error('The signed-in account changed. Try again.');
+      }
       await _db.collection('users').doc(clean).update({'lastSeen': FieldValue.serverTimestamp()});
 
       final doc = await _db.collection('users').doc(clean).get();
       final name = doc.data()?['displayNameOriginal'] as String? ?? '';
+      if (_auth.currentUser?.uid != uid) {
+        _crypto.lock();
+        return LoginResult.error('The signed-in account changed. Try again.');
+      }
 
-      await _saveLocal(clean, name);
+      final salt = _randomBytes(32);
+      final localHash = await _hashPinPbkdf2(pin, salt);
+      if (_auth.currentUser?.uid != uid) {
+        _crypto.lock();
+        return LoginResult.error('The signed-in account changed. Try again.');
+      }
       await _saveSessionVersion(newVersion);
+      await _saveLocalPin(pin, localHash, base64.encode(salt), clean);
+      await _saveLocal(clean, name);
       saveFcmToken();
       return LoginResult.success(clean, name);
     } on FirebaseException catch (e) {
+      if (unlockedIdentity) _crypto.lock();
       return LoginResult.error('${e.code}: ${e.message}');
     } catch (e) {
+      if (unlockedIdentity) _crypto.lock();
       return LoginResult.error('Unexpected error: $e');
     }
   }
@@ -711,6 +726,7 @@ class AuthService {
   }
 
   Future<void> releaseDeviceLock() async {
+    if (_secureAccount != null) return;
     final code = _cachedCode;
     if (code == null) return;
     await _db.collection('user_secrets').doc(code).update({
@@ -720,11 +736,32 @@ class AuthService {
   }
 
   Future<void> _saveLocal(String code, String name) async {
+    final user = _auth.currentUser;
+    if (user == null) throw StateError('Cannot save a signed-out session.');
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_uidKey, user.uid);
     await prefs.setString(_codeKey, code);
     await prefs.setString(_nameKey, name);
     _cachedCode = code;
     _cachedName = name;
+  }
+
+  Future<void> _saveLocalPin(
+    String pin,
+    String hash,
+    String salt,
+    String? code,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_pinHashKey, hash);
+    await prefs.setString(_pinSaltKey, salt);
+    await prefs.setString(_pinVersionKey, 'pbkdf2');
+    await prefs.setInt(_pinLengthKey, pin.length);
+    if (code == null) {
+      await prefs.remove(_pinOwnerKey);
+    } else {
+      await prefs.setString(_pinOwnerKey, code);
+    }
   }
 
   Future<void> saveFcmToken() async {
@@ -758,13 +795,13 @@ class RegisterResult {
 
 class LoginResult {
   final bool success;
-  final bool isDeviceLocked;
+  final bool pinRequired;
   final String? code;
   final String? name;
   final String? errorMessage;
-  LoginResult._({required this.success, this.isDeviceLocked = false, this.code, this.name, this.errorMessage});
+  LoginResult._({required this.success, this.pinRequired = false, this.code, this.name, this.errorMessage});
   factory LoginResult.success(String code, String name) => LoginResult._(success: true, code: code, name: name);
-  factory LoginResult.deviceLocked() => LoginResult._(success: false, isDeviceLocked: true);
+  factory LoginResult.needsPin() => LoginResult._(success: false, pinRequired: true);
   factory LoginResult.error(String message) => LoginResult._(success: false, errorMessage: message);
 }
 

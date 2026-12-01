@@ -490,7 +490,7 @@ class AppSettings extends ChangeNotifier {
 
   bool _devModeUnlocked = false;
 
-  final _auth = AuthService();
+  late final _auth = AuthService();
   Timer? _cloudDebounce;
 
   // ════════════════════════════════════════
@@ -725,12 +725,14 @@ class AppSettings extends ChangeNotifier {
     final code = _auth.currentCode;
     if (code == null) return;
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(code)
-          .get();
-      final data = doc.data();
-      if (data == null) return;
+      final secure = _auth.secureAccount;
+      final ref = secure == null
+          ? FirebaseFirestore.instance.collection('users').doc(code)
+          : FirebaseFirestore.instance.collection('private_v2').doc(secure.uid)
+              .collection('data').doc('preferences');
+      final doc = await ref.get();
+      final data = doc.data() ?? <String, dynamic>{};
+      if (secure == null && !doc.exists) return;
 
       final raw = data['preferences'] as String?;
       if (raw == null) {
@@ -771,12 +773,22 @@ class AppSettings extends ChangeNotifier {
 
   Future<void> _pushToCloudNow(String code) async {
     try {
-      await FirebaseFirestore.instance.collection('users').doc(code).update({
+      final secure = _auth.secureAccount;
+      final ref = secure == null
+          ? FirebaseFirestore.instance.collection('users').doc(code)
+          : FirebaseFirestore.instance.collection('private_v2').doc(secure.uid)
+              .collection('data').doc('preferences');
+      final data = {
         'preferences': jsonEncode(_serializeAll()),
         'homeOrder': _homeOrder,
         'enterToSend': _enterToSend,
         'preferencesUpdatedAt': FieldValue.serverTimestamp(),
-      });
+      };
+      if (secure == null) {
+        await ref.update(data);
+      } else {
+        await ref.set(data, SetOptions(merge: true));
+      }
     } catch (e) {
       print('[settings] cloud push failed: $e');
     }

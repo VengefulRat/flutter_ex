@@ -15,6 +15,7 @@ import '../widgets/support_link.dart';
 import 'lock_screen.dart';
 import 'web_qr_panel.dart';
 import 'staged_account_demo.dart';
+import 'account_screen.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
 class LoginScreen extends StatefulWidget {
@@ -46,16 +47,6 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  late int _mode; // 0 = Login, 1 = Register, 2 = Web QR
-
-  @override
-  void initState() {
-    super.initState();
-    // Web uses the old code + PIN login for now.
-    // QR login is disabled until we fix it properly.
-    _mode = widget.startOnLogin ? 0 : 1;
-  }
-
   @override
   Widget build(BuildContext context) {
     final migration = widget._migration;
@@ -67,6 +58,30 @@ class _LoginScreenState extends State<LoginScreen> {
         storage: migration.storage,
       );
     }
+    return AccountScreen(startOnLogin: widget.startOnLogin);
+  }
+}
+
+class LegacyLoginScreen extends StatefulWidget {
+  const LegacyLoginScreen({super.key, this.startOnLogin = false});
+
+  final bool startOnLogin;
+
+  @override
+  State<LegacyLoginScreen> createState() => _LegacyLoginScreenState();
+}
+
+class _LegacyLoginScreenState extends State<LegacyLoginScreen> {
+  late int _mode;
+
+  @override
+  void initState() {
+    super.initState();
+    _mode = widget.startOnLogin ? 0 : 1;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final isDesktop = MediaQuery.sizeOf(context).width >= 900;
     final panels = AnimatedSwitcher(
           duration: const Duration(milliseconds: 400),
@@ -650,18 +665,11 @@ class _LoginPanelState extends State<_LoginPanel> {
     });
     final result = await _auth.login(_ctrl.text);
     if (!mounted) return;
-    if (result.success) {
-      await appSettings.syncFromCloud();
-      await SandboxSync.syncOnLogin();
-      if (!mounted) return;
-      Navigator.of(
-        context,
-      ).pushAndRemoveUntil(fadeRoute(const HomeScreen()), (_) => false);
-    } else if (result.isDeviceLocked) {
+    if (result.pinRequired) {
       setState(() {
         _loading = false;
       });
-      _showDeviceLockedDialog();
+      _showPinDialog();
     } else {
       setState(() {
         _error = result.errorMessage;
@@ -670,7 +678,7 @@ class _LoginPanelState extends State<_LoginPanel> {
     }
   }
 
-  void _showDeviceLockedDialog() {
+  void _showPinDialog() {
     final pinCtrl = TextEditingController();
     bool loading = false;
     String? error;
@@ -689,7 +697,7 @@ class _LoginPanelState extends State<_LoginPanel> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'ACCOUNT LOCKED',
+                  'ENTER YOUR PIN',
                   style: TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 9,
@@ -699,8 +707,8 @@ class _LoginPanelState extends State<_LoginPanel> {
                 ),
                 const SizedBox(height: 12),
                 const Text(
-                  'This account is locked to another device.\n\n'
-                  'If this is you on a new device, enter your PIN to add this device. Your other devices stay signed in.',
+                  'Enter your account PIN to sign in on this device. '
+                  'Your other devices stay signed in.',
                   style: TextStyle(
                     fontSize: 13,
                     color: cMist,
@@ -837,7 +845,7 @@ class _LoginPanelState extends State<_LoginPanel> {
                                     ),
                                   )
                                 : const Text(
-                                    'Add this device',
+                                    'Sign in',
                                     style: TextStyle(
                                       fontFamily: 'monospace',
                                       fontSize: 9,

@@ -6,6 +6,7 @@ import 'package:lore/services/auth_service.dart';
 class _FakeAuth implements AuthService {
   int silentUnlockCalls = 0;
   int pinUnlockCalls = 0;
+  int loginCalls = 0;
 
   @override
   String? get currentCode => 'LR-TEST-CODE';
@@ -17,8 +18,10 @@ class _FakeAuth implements AuthService {
   Future<bool> isBiometricsEnabled() async => false;
 
   @override
-  Future<LoginResult> login(String code) async =>
-      LoginResult.success(code, 'Writer');
+  Future<LoginResult> login(String code) async {
+    loginCalls++;
+    return LoginResult.success(code, 'Writer');
+  }
 
   @override
   Future<bool> silentUnlock() async {
@@ -75,8 +78,17 @@ void main() {
     );
     await tester.tap(find.text('Open lock'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Use a different account code'));
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
+    expect(find.byType(LockScreen), findsOneWidget);
+    await tester.tap(find.text('Use your account code'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'lr-other');
+    await tester.tap(find.text('Unlock'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('not the signed-in account'), findsOneWidget);
+    expect(auth.loginCalls, 0);
+
     await tester.enterText(find.byType(TextField), 'lr-test-code');
     await tester.tap(find.text('Unlock'));
     await tester.pumpAndSettle();
@@ -84,6 +96,7 @@ void main() {
     expect(find.byType(LockScreen), findsOneWidget);
     expect(find.textContaining('Code accepted. Enter your PIN'), findsOneWidget);
     expect(auth.silentUnlockCalls, 0);
+    expect(auth.loginCalls, 0);
 
     await tester.enterText(find.byType(TextField), '111111');
     await tester.pumpAndSettle();

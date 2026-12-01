@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:firebase_core/firebase_core.dart';
 import '../services/auth_service.dart';
 import '../theme.dart';
 import 'package:local_auth/local_auth.dart';
@@ -154,8 +155,26 @@ class _LockScreenState extends State<LockScreen> {
     if (!ok) {
       final code = _auth.currentCode;
       if (code != null) {
-        final remote = await _auth.verifyPinRemote(code, _pinInput);
-        ok = remote.success;
+        try {
+          final remote = await _auth.verifyPinRemote(code, _pinInput);
+          ok = remote.success;
+        } on FirebaseException catch (error) {
+          if (mounted) {
+            setState(() {
+              _verifying = false;
+              _error = 'Could not verify the PIN: ${error.message ?? error.code}';
+            });
+          }
+          return;
+        } on FormatException catch (error) {
+          if (mounted) {
+            setState(() {
+              _verifying = false;
+              _error = 'Could not verify the PIN: ${error.message}';
+            });
+          }
+          return;
+        }
       }
     }
 
@@ -196,14 +215,10 @@ class _LockScreenState extends State<LockScreen> {
       _codeLoading = true;
       _error = null;
     });
-    final result = await _auth.login(code);
-    if (!mounted) return;
-    if (!result.success) {
+    if (code != _auth.currentCode) {
       setState(() {
         _codeLoading = false;
-        _error = result.isDeviceLocked
-            ? 'This account is locked to another device.'
-            : 'Code not found.';
+        _error = 'This is not the signed-in account. Unlock and sign out to switch accounts.';
       });
       return;
     }
@@ -226,7 +241,10 @@ class _LockScreenState extends State<LockScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      PopScope(canPop: false, child: _buildLockContent(context));
+
+  Widget _buildLockContent(BuildContext context) {
     if (_loading) {
       return const Scaffold(
         backgroundColor: cVoid,
@@ -304,7 +322,7 @@ class _LockScreenState extends State<LockScreen> {
                                 _error = null;
                               }),
                               child: const Text(
-                                'Use a different account code',
+                                'Use your account code',
                                 style: TextStyle(
                                   fontFamily: 'monospace',
                                   fontSize: 9,

@@ -8,19 +8,15 @@ import 'firebase_options.dart';
 import 'theme.dart';
 import 'widgets/shared.dart';
 import 'screens/login_screen.dart';
-import 'screens/lock_screen.dart';
+import 'screens/account_screen.dart';
 import 'settings.dart';
-import 'services/auth_service.dart';
-import 'services/crypto_service.dart';
-import 'services/sandbox_sync.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_quill/flutter_quill.dart'
     show FlutterQuillLocalizations;
 import 'screens/diary_screen.dart';
 import 'services/sound_service.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
-import 'screens/home_screen.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'migration_demo.dart' show MigrationDemoHome;
 
 const migrationDemoEnabled =
@@ -139,47 +135,10 @@ class _SplashScreenState extends State<SplashScreen>
 
     _ctrl.forward().then((_) async {
       if (!mounted) return;
-      final auth = AuthService();
-      final hasSession = await auth.restoreSession();
-      if (hasSession) {
-        await appSettings.syncFromCloud();
-        await _pullSandboxIfAny();
-      }
-      if (!mounted) return;
-
-      // Lock decision happens BEFORE home mounts. Otherwise home builds
-      // underneath the lock screen and flashes for a frame.
-      if (hasSession) {
-        final code = auth.currentCode;
-        if (code != null) {
-          final crypto = CryptoService();
-          bool shouldLock = await auth.shouldLock();
-
-          // Wiped-device recovery: server has keys, local has nothing.
-          if (!crypto.isUnlocked && !shouldLock) {
-            final hasRemote = await crypto.hasRemoteKeyMaterial(code);
-            if (hasRemote) shouldLock = true;
-          }
-
-          if (shouldLock) {
-            if (!mounted) return;
-            await showLockScreen(context);
-            if (!mounted) return;
-          } else {
-            await crypto.silentUnlock(code);
-          }
-        }
-      }
-
-      if (!mounted) return;
       // Fade out music over 2 seconds
       _fadeOutMusic();
       Navigator.of(context).pushReplacement(
-        fadeRoute(
-          hasSession
-              ? const HomeScreen()
-              : (kIsWeb ? const LandingScreen() : const LandingScreen()),
-        ),
+        fadeRoute(const AccountScreen()),
       );
     });
   }
@@ -209,10 +168,6 @@ class _SplashScreenState extends State<SplashScreen>
       }
       if (!_musicStopping && mounted) await _player.stop();
     } catch (_) {}
-  }
-
-  Future<void> _pullSandboxIfAny() async {
-    await SandboxSync.syncOnLogin();
   }
 
   @override

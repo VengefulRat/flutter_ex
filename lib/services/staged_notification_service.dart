@@ -58,10 +58,19 @@ class StagedNotificationService {
     }
   }
 
+  StagedNotificationService.production({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+    required String accountUid,
+  }) : _auth = auth,
+       _firestore = firestore,
+       _accountUid = accountUid,
+       _accounts = AccountService(auth: auth, firestore: firestore);
+
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
   final String _accountUid;
-  final StagedAccountService _accounts;
+  final AccountService _accounts;
   static const _server = GetOptions(source: Source.server);
   static final _idPattern = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
 

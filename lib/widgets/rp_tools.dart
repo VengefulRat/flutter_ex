@@ -23,6 +23,7 @@ class RPToolsPanel extends StatefulWidget {
   final void Function(CharacterEntry) onImportCharacter;
   final void Function(WorldEntry) onRemoveWorld;
   final void Function(CharacterEntry) onRemoveCharacter;
+  final Future<void> Function(RPNote? before, RPNote? after)? onNoteChanged;
 
   final bool isSidebar;
 
@@ -42,6 +43,7 @@ class RPToolsPanel extends StatefulWidget {
     required this.onImportCharacter,
     required this.onRemoveWorld,
     required this.onRemoveCharacter,
+    this.onNoteChanged,
     this.isSidebar = false,
   });
 
@@ -95,6 +97,9 @@ Future<void> _openNoteEditor({RPNote? note}) async {
       }
     }
   });
+  if (widget.onNoteChanged != null) {
+    await widget.onNoteChanged!(note, result.deleted ? null : result.note);
+  }
 }
 
   @override
@@ -262,7 +267,10 @@ Future<void> _openNoteEditor({RPNote? note}) async {
               ),
             ),
             GestureDetector(
-              onTap: () => setState(() => note.isPinned = !note.isPinned),
+              onTap: () {
+                setState(() => note.isPinned = !note.isPinned);
+                widget.onNoteChanged?.call(note, note);
+              },
               child: Icon(
                 note.isPinned ? Icons.push_pin : Icons.push_pin_outlined,
                 size: 14,

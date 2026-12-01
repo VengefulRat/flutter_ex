@@ -22,6 +22,7 @@ import 'package:lore/services/staged_room_ooc_service.dart';
 import 'package:lore/services/staged_room_post_writer.dart';
 import 'package:lore/screens/staged_account_demo.dart';
 import 'package:lore/screens/login_screen.dart';
+import 'package:lore/screens/rp_room.dart';
 import 'package:lore/screens/staged_published_story_demo.dart';
 import 'package:lore/screens/staged_room_invites_demo.dart';
 import 'package:lore/screens/staged_story_import_demo.dart';
@@ -128,7 +129,7 @@ void main() {
   testWidgets('two accounts restore an approved story through the emulators', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(900, 1800);
+    tester.view.physicalSize = const Size(800, 1800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -166,8 +167,42 @@ void main() {
       );
     }
 
+    Future<void> openRoomPostActions(String postId) async {
+      final refresh = find.byKey(const ValueKey('migration-room-refresh'));
+      await tester.runAsync(() async {
+        for (var i = 0; i < 300; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          await tester.pump();
+          if (tester.widget<IconButton>(refresh).onPressed != null) return;
+        }
+      });
+      expect(tester.widget<IconButton>(refresh).onPressed, isNotNull);
+      final header = find.byKey(ValueKey('migration-post-header-$postId'));
+      await tester.ensureVisible(header);
+      expect(
+        header.hitTestable(),
+        findsOneWidget,
+        reason: 'Header position: ${tester.getCenter(header)}',
+      );
+      await tester.longPress(header);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(
+        find.text('Quote this post'),
+        findsOneWidget,
+        reason: tester
+            .widgetList<Text>(find.byType(Text))
+            .map((text) => text.data)
+            .whereType<String>()
+            .join(' | '),
+      );
+    }
+
     final accounts = StagedAccountService(auth: auth, firestore: firestore);
     final identities = StagedIdentityService(auth: auth, firestore: firestore);
+    final runId = DateTime.now().microsecondsSinceEpoch;
+    final aliceEmail = 'android-alice-$runId@example.invalid';
+    final bobEmail = 'android-bob-$runId@example.invalid';
     final restore = StagedRestoreService(
       auth: auth,
       firestore: firestore,
@@ -175,9 +210,9 @@ void main() {
     );
 
     final alice = await accounts.register(
-      email: 'android-alice@example.invalid',
+      email: aliceEmail,
       password: 'emulator-password',
-      name: 'AndroidAlice',
+      name: 'Alice$runId',
     );
     await identities.initialize(pin: '123456', password: 'emulator-password');
     final aliceKey = await identities.unlock(
@@ -209,9 +244,9 @@ void main() {
     );
     await device.clearAndSignOut();
     final bob = await accounts.register(
-      email: 'android-bob@example.invalid',
+      email: bobEmail,
       password: 'emulator-password',
-      name: 'AndroidBob',
+      name: 'Bob$runId',
     );
     await identities.initialize(pin: '654321', password: 'emulator-password');
     final bobKey = await identities.unlock(
@@ -219,10 +254,7 @@ void main() {
       password: 'emulator-password',
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final aliceInvites = StagedRoomInvites(
       auth: auth,
       firestore: firestore,
@@ -278,10 +310,7 @@ void main() {
       throwsStateError,
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     await expectLater(aliceInvites.rooms(), throwsStateError);
     final bobInvites = StagedRoomInvites(
       auth: auth,
@@ -329,10 +358,7 @@ void main() {
     final roomId = rooms.single.id;
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final aliceNotifications = await StagedNotificationService(
       auth: auth,
       firestore: firestore,
@@ -381,10 +407,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     await tester.pumpWidget(
       MaterialApp(
         home: StagedRoomInvitesDemo(
@@ -432,10 +455,7 @@ void main() {
     await waitFor('The signed-in account changed. Return and sign in again.');
     expect(find.textContaining('Your account code:'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     expect((await aliceInvites.rooms()).single.id, roomId);
     final otherParticipantPosts = await restore.loadRoomPosts(
       sessionId: roomId,
@@ -475,10 +495,7 @@ void main() {
       'First new room post',
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     await StagedRoomPostWriter(
       auth: auth,
       firestore: firestore,
@@ -486,10 +503,7 @@ void main() {
       identity: bobKey,
     ).deletePost(sessionId: roomId, postId: freshDemoPost.id);
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final raceWriter = StagedRoomPostWriter(
       auth: auth,
       firestore: firestore,
@@ -560,10 +574,7 @@ void main() {
       expect(restoreError, isNull);
       expect(postError, isNotNull);
       await auth.signOut();
-      await accounts.signIn(
-        email: 'android-bob@example.invalid',
-        password: 'emulator-password',
-      );
+      await accounts.signIn(email: bobEmail, password: 'emulator-password');
       final review = await restore.loadReview(
         sessionId: roomId,
         identity: bobKey,
@@ -571,10 +582,7 @@ void main() {
       await restore.decide(review, approve: false);
       expect((await room.collection('posts').get()).docs, isEmpty);
       await auth.signOut();
-      await accounts.signIn(
-        email: 'android-alice@example.invalid',
-        password: 'emulator-password',
-      );
+      await accounts.signIn(email: aliceEmail, password: 'emulator-password');
       resumeMessage = 'Restore status: rejected';
     }
     await aliceInvites.send(bob.code);
@@ -582,10 +590,7 @@ void main() {
       (invite) => invite.status == 'pending',
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     await bobInvites.respond(secondInvite.id, accept: false);
     await bobInvites.respond(secondInvite.id, accept: false);
     await expectLater(
@@ -599,10 +604,7 @@ void main() {
       'declined',
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final aliceWriter = StagedRoomPostWriter(
       auth: auth,
       firestore: firestore,
@@ -771,10 +773,7 @@ void main() {
     await waitFor('The signed-in account changed. Return and sign in again.');
     expect(find.text('Posts: 2'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     final oldReview = await restore.loadReview(
       sessionId: roomId,
       identity: bobKey,
@@ -823,10 +822,7 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     await restore.stage(
       sessionId: roomId,
       reviewerCode: bob.code,
@@ -835,10 +831,7 @@ void main() {
       authorCodes: authors,
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     await expectLater(
       restore.decide(oldReview, approve: true),
       throwsStateError,
@@ -871,10 +864,7 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final incorrectBackup = await encodeRpStory(
       sessionId: backup.sessionId,
       session: backup.session,
@@ -955,10 +945,7 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     final post = await room.collection('posts').doc('post').get();
     expect(post.exists, isTrue);
     expect(post.data()?['content'], isNot('Story'));
@@ -984,10 +971,7 @@ void main() {
       quotedAuthor: 'Alice',
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final postNotifications = await StagedNotificationService(
       auth: auth,
       firestore: firestore,
@@ -1042,10 +1026,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     final bobOoc = StagedRoomOocService(
       auth: auth,
       firestore: firestore,
@@ -1058,10 +1039,7 @@ void main() {
     expect(encryptedOoc.data()?['content'], isNot('Ready to pause?'));
     expect(encryptedOoc.data()?['encrypted'], isTrue);
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     final aliceOoc = StagedRoomOocService(
       auth: auth,
       firestore: firestore,
@@ -1150,10 +1128,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     final encryptedPost = await room.collection('posts').doc(newPostId).get();
     expect(encryptedPost.data()?['content'], isNot('New encrypted post'));
     var postsWithNew = await restore.loadPublishedPosts(
@@ -1200,10 +1175,7 @@ void main() {
       throwsA(isA<StagedPostConflictException>()),
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-alice@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: aliceEmail, password: 'emulator-password');
     await expectLater(
       aliceWriter.editPostIfUnchanged(
         sessionId: roomId,
@@ -1222,10 +1194,7 @@ void main() {
       throwsStateError,
     );
     await auth.signOut();
-    await accounts.signIn(
-      email: 'android-bob@example.invalid',
-      password: 'emulator-password',
-    );
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
     await bobWriter.deletePost(sessionId: roomId, postId: newPostId);
     await expectLater(
       bobWriter.editPostIfUnchanged(
@@ -1274,6 +1243,189 @@ void main() {
     );
     await tester.ensureVisible(find.widgetWithText(FilledButton, 'Open room'));
     await tester.tap(find.widgetWithText(FilledButton, 'Open room'));
+    await waitFor('Posts: 2');
+    final openRealRoom = find.byKey(const ValueKey('open-real-migration-room'));
+    await tester.ensureVisible(openRealRoom);
+    await tester.tap(openRealRoom);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(RPRoomScreen), findsOneWidget);
+    expect(find.textContaining('LOCAL EMULATOR TEST:'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('migration-room-ooc')));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byKey(const ValueKey('staged-ooc-input')), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Prelude'));
+    await tester.pump();
+    expect(find.text('The beginning'), findsWidgets);
+    await openRoomPostActions('post-alice');
+    expect(find.text('Edit post'), findsNothing);
+    await tester.tap(find.text('Quote this post'));
+    await tester.pump();
+    final realEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    realEditor.setText('A local real room post');
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Post').last);
+    await tester.runAsync(() async {
+      for (var i = 0; i < 300; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        if (find.text('A local real room post').evaluate().isNotEmpty) return;
+      }
+    });
+    expect(find.text('A local real room post'), findsWidgets);
+    final realRoomPost = (await room.collection('posts').get()).docs
+        .singleWhere((doc) => doc.id != 'post' && doc.id != 'post-alice');
+    expect(realRoomPost.data()['encrypted'], isTrue);
+    expect(realRoomPost.data()['content'], isNot('A local real room post'));
+    final realRoomDecrypted = (await restore.loadRoomPosts(
+      sessionId: roomId,
+      identity: bobKey,
+    )).singleWhere((post) => post['id'] == realRoomPost.id);
+    expect(realRoomDecrypted['content'], 'A local real room post');
+    expect(realRoomDecrypted['quotedPostId'], 'post-alice');
+    expect(realRoomDecrypted['chapter'], 'Prelude');
+    await tester.tap(find.byKey(const ValueKey('migration-open-editor')));
+    await tester.pump();
+    tester
+        .state<SuperEditorBoxState>(find.byType(SuperEditorBox))
+        .setText('Keep my draft');
+    await tester.pump();
+    await openRoomPostActions(realRoomPost.id);
+    await tester.tap(find.text('Edit post'));
+    await tester.pump();
+    final editRealEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    editRealEditor.setText('Edited local real room post');
+    await tester.pump();
+    final realEditedRuns = jsonDecode(encodeEditorRuns(editRealEditor.runs));
+    await tester.tap(find.text('Save').last);
+    await tester.runAsync(() async {
+      for (var i = 0; i < 300; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        if (find.text('Edited local real room post').evaluate().isNotEmpty) {
+          return;
+        }
+      }
+    });
+    expect(find.text('Edited local real room post'), findsWidgets);
+    expect(
+      tester.state<SuperEditorBoxState>(find.byType(SuperEditorBox)).plainText,
+      'Keep my draft',
+    );
+    final afterRealEdit = (await restore.loadRoomPosts(
+      sessionId: roomId,
+      identity: bobKey,
+      includeEditVersions: true,
+    )).singleWhere((post) => post['id'] == realRoomPost.id);
+    expect(afterRealEdit['content'], 'Edited local real room post');
+    expect(jsonDecode(afterRealEdit['contentRuns'] as String), realEditedRuns);
+
+    await openRoomPostActions(realRoomPost.id);
+    await tester.tap(find.text('Edit post'));
+    await tester.pump();
+    final conflictingEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    conflictingEditor.setText('Unsaved local edit');
+    await tester.pump();
+    await bobWriter.editPostIfUnchanged(
+      sessionId: roomId,
+      postId: realRoomPost.id,
+      version: afterRealEdit['editVersion'] as StagedPostVersion,
+      newContent: 'Remote edit',
+    );
+    await tester.tap(find.text('Save').last);
+    await waitFor(
+      'This post changed or was deleted elsewhere. Your edit was not saved. Refresh, then copy it before cancelling and starting again.',
+    );
+    expect(conflictingEditor.plainText, 'Unsaved local edit');
+    await tester.tap(find.byKey(const ValueKey('migration-room-refresh')));
+    await waitFor(
+      'This post changed or was deleted elsewhere. Your edit was not saved. Copy it before cancelling and starting again.',
+    );
+    expect(conflictingEditor.plainText, 'Unsaved local edit');
+    await tester.tap(find.text('Cancel').last);
+    await tester.pump();
+    await tester.tap(find.text('Discard'));
+    await tester.pump();
+    expect(
+      tester.state<SuperEditorBoxState>(find.byType(SuperEditorBox)).plainText,
+      'Keep my draft',
+    );
+    final remotePost = (await restore.loadRoomPosts(
+      sessionId: roomId,
+      identity: bobKey,
+      includeEditVersions: true,
+    )).singleWhere((post) => post['id'] == realRoomPost.id);
+    await bobWriter.editPostIfUnchanged(
+      sessionId: roomId,
+      postId: realRoomPost.id,
+      version: remotePost['editVersion'] as StagedPostVersion,
+      newContent: 'Changed before deletion',
+    );
+    await openRoomPostActions(realRoomPost.id);
+    await tester.tap(find.text('Delete post'));
+    await tester.pump();
+    await tester.tap(find.text('Delete').last);
+    await waitFor(
+      'This post changed or was deleted elsewhere. Refresh before deleting.',
+    );
+    expect(
+      (await room.collection('posts').doc(realRoomPost.id).get()).exists,
+      isTrue,
+    );
+    await tester.tap(find.byKey(const ValueKey('migration-room-refresh')));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 300; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        final refresh = find.byKey(const ValueKey('migration-room-refresh'));
+        if (tester.widget<IconButton>(refresh).onPressed != null) {
+          return;
+        }
+      }
+    });
+    await openRoomPostActions(realRoomPost.id);
+    await tester.tap(find.text('Delete post'));
+    await tester.pump();
+    await tester.tap(find.text('Delete').last);
+    await tester.runAsync(() async {
+      for (var i = 0; i < 300; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        if (find
+            .byKey(ValueKey('migration-post-${realRoomPost.id}'))
+            .evaluate()
+            .isEmpty) {
+          return;
+        }
+      }
+    });
+    expect(
+      find.byKey(ValueKey('migration-post-${realRoomPost.id}')),
+      findsNothing,
+    );
+    expect(
+      (await room.collection('posts').doc(realRoomPost.id).get()).exists,
+      isFalse,
+    );
+    expect(
+      tester.state<SuperEditorBoxState>(find.byType(SuperEditorBox)).plainText,
+      'Keep my draft',
+    );
+    await tester.tap(find.text('Cancel').last);
+    await tester.pump();
+    await tester.pageBack();
+    await waitFor('Story refreshed.');
     await waitFor('Posts: 2');
     expect(find.text('Imported demo story'), findsOneWidget);
     expect(find.text('A restored story for testing.'), findsOneWidget);
@@ -1676,6 +1828,64 @@ void main() {
     await waitFor('The signed-in account changed. Return and sign in again.');
     expect(find.text('The beginning'), findsNothing);
     expect(find.text('Story', findRichText: true), findsNothing);
+    expect(find.byType(SuperEditorBox), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await accounts.signIn(email: bobEmail, password: 'emulator-password');
+    const emptySnapshot = MigrationRoomSnapshot(
+      posts: [],
+      chapters: ['Chapter 1'],
+      postChapters: {},
+    );
+    var attempts = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RPRoomScreen.migration(
+          sessionId: roomId,
+          title: 'Failure test',
+          migration: MigrationRoomAdapter(
+            auth: auth,
+            accountUid: bob.uid,
+            initial: emptySnapshot,
+            refresh: () async => emptySnapshot,
+            send: (_, _, _, _) async {
+              attempts++;
+              throw StateError('Simulated interruption');
+            },
+            runsForEdit: (_) => throw StateError('No editable posts.'),
+            edit: (_, _, _, _) async => throw StateError('No editable posts.'),
+            delete: (_, _) async => throw StateError('No deletable posts.'),
+            openOoc: () async {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('migration-open-editor')));
+    await tester.pump();
+    final interruptedEditor = tester.state<SuperEditorBoxState>(
+      find.byType(SuperEditorBox),
+    );
+    interruptedEditor.setText('Keep this draft');
+    await tester.pump();
+    await tester.tap(find.text('Post').last);
+    await tester.pump();
+    expect(find.textContaining('Post could not be confirmed:'), findsOneWidget);
+    expect(interruptedEditor.plainText, 'Keep this draft');
+    await tester.tap(find.text('Post').last);
+    await tester.pump();
+    expect(attempts, 1);
+    await tester.tap(find.byKey(const ValueKey('migration-room-refresh')));
+    await tester.pump();
+    expect(
+      find.text(
+        'Story refreshed. Check whether your draft was sent before retrying.',
+      ),
+      findsOneWidget,
+    );
+    expect(interruptedEditor.plainText, 'Keep this draft');
+    await auth.signOut();
+    await waitFor('Room locked.');
+    expect(find.text('Failure test'), findsNothing);
     expect(find.byType(SuperEditorBox), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });

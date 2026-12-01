@@ -43,10 +43,19 @@ class StagedRoomInvites {
        _accountUid = accountUid,
        _accounts = StagedAccountService(auth: auth, firestore: firestore);
 
+  StagedRoomInvites.production({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+    required String accountUid,
+  }) : _auth = auth,
+       _firestore = firestore,
+       _accountUid = accountUid,
+       _accounts = AccountService(auth: auth, firestore: firestore);
+
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
   final String _accountUid;
-  final StagedAccountService _accounts;
+  final AccountService _accounts;
   static const _server = GetOptions(source: Source.server);
   static final _codePattern = RegExp(
     r'^LR-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$',
@@ -60,7 +69,7 @@ class StagedRoomInvites {
     }
   }
 
-  Future<StagedAccount> _account() async {
+  Future<Account> _account() async {
     _requireUser();
     final account = await _accounts.currentAccount();
     _requireUser();

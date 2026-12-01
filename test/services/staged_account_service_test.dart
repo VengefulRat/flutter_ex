@@ -9,15 +9,19 @@ import 'package:cryptography/cryptography.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:lore/services/staged_account_service.dart';
 import 'package:lore/services/staged_device_unlock.dart';
 import 'package:lore/services/staged_identity_service.dart';
 import 'package:lore/services/staged_room_key_service.dart';
+import 'package:lore/services/staged_room_post_writer.dart';
 import 'package:lore/screens/staged_account_demo.dart';
 import 'package:lore/screens/login_screen.dart';
+import 'package:lore/screens/rp_room.dart';
 import 'package:lore/screens/staged_room_invites_demo.dart';
+import 'package:lore/widgets/super_editor_box.dart';
 
 class _App extends Fake implements FirebaseApp {
   _App(String projectId)
@@ -47,6 +51,17 @@ class _User extends Fake implements User {
 
   @override
   bool get isAnonymous => false;
+
+  @override
+  bool emailVerified = false;
+
+  @override
+  String? displayName;
+
+  @override
+  Future<void> updateDisplayName(String? displayName) async {
+    this.displayName = displayName;
+  }
 
   @override
   Future<UserCredential> reauthenticateWithCredential(
@@ -355,6 +370,50 @@ class _Transaction extends Fake implements Transaction {
   }
 }
 
+class _Batch extends Fake implements WriteBatch {
+  _Batch(this.store);
+  final _Firestore store;
+  final writes = <String, Map<String, dynamic>>{};
+  final updates = <String, Map<String, dynamic>>{};
+
+  @override
+  void set<T>(DocumentReference<T> reference, T data, [SetOptions? options]) {
+    writes[reference.path] = Map<String, dynamic>.from(
+      data as Map<String, dynamic>,
+    );
+  }
+
+  @override
+  void update(DocumentReference reference, Map<String, dynamic> data) {
+    updates[reference.path] = data;
+  }
+
+  @override
+  Future<void> commit() async {
+    if (store.failNextBatch) {
+      store.failNextBatch = false;
+      throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable');
+    }
+    store.beforeBatchCommit?.call();
+    if (writes.keys.any(store.documents.containsKey) ||
+        updates.entries.any(
+          (entry) =>
+              !store.documents.containsKey(entry.key) ||
+              (entry.value.containsKey('publicKey') &&
+                  store.documents[entry.key]!.containsKey('publicKey')),
+        )) {
+      throw FirebaseException(
+        plugin: 'cloud_firestore',
+        code: 'permission-denied',
+      );
+    }
+    store.documents.addAll(writes);
+    for (final entry in updates.entries) {
+      store.documents[entry.key]!.addAll(entry.value);
+    }
+  }
+}
+
 class _Firestore extends Fake implements FirebaseFirestore {
   _Firestore(this.app);
 
@@ -363,15 +422,20 @@ class _Firestore extends Fake implements FirebaseFirestore {
 
   final documents = <String, Map<String, dynamic>>{};
   bool failNextTransaction = false;
+  bool failNextBatch = false;
   bool failNextQuery = false;
   bool requireReauthentication = false;
   bool rejectTransactionCallbackErrors = false;
   void Function(String)? beforeRead;
   void Function(String)? beforeTransactionRead;
+  void Function()? beforeBatchCommit;
 
   @override
   CollectionReference<Map<String, dynamic>> collection(String path) =>
       _Collection(this, path);
+
+  @override
+  WriteBatch batch() => _Batch(this);
 
   @override
   Future<T> runTransaction<T>(
@@ -411,6 +475,179 @@ void main() {
     auth = _Auth(app);
     firestore = _Firestore(app);
     service = StagedAccountService(auth: auth, firestore: firestore);
+  });
+
+  for (final width in [800.0, 1200.0]) {
+    testWidgets('existing room layout isolates migration at width $width', (
+      tester,
+    ) async {
+      tester.view.physicalSize = Size(width, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await auth.createUserWithEmailAndPassword(
+        email: 'room@example.invalid',
+        password: 'password',
+      );
+      final post = RPPost(
+        id: 'partner',
+        author: 'Partner',
+        isUser: false,
+        content: 'A story post',
+        timestamp: DateTime(2026),
+      );
+      final snapshot = MigrationRoomSnapshot(
+        posts: [post],
+        chapters: const ['Prelude'],
+        postChapters: const {},
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RPRoomScreen.migration(
+            sessionId: 'room',
+            title: 'Story',
+            migration: MigrationRoomAdapter(
+              auth: auth,
+              accountUid: auth.currentUser!.uid,
+              initial: snapshot,
+              refresh: () async => snapshot,
+              send: (_, _, _, _) async {},
+              runsForEdit: (_) => [],
+              edit: (_, _, _, _) async {},
+              delete: (_, _) async {},
+              openOoc: () async {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rp_cards_list')), findsOneWidget);
+      expect(find.text('A story post'), findsWidgets);
+      expect(find.text('+ Chapter'), findsNothing);
+      expect(find.textContaining('LOCAL EMULATOR TEST:'), findsOneWidget);
+
+      final card = find.byKey(const ValueKey('migration-post-partner'));
+      await tester.longPressAt(tester.getTopLeft(card) + const Offset(5, 15));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Quote this post'), findsOneWidget);
+      expect(find.text('Edit post'), findsNothing);
+      expect(find.text('Delete post'), findsNothing);
+      expect(find.text('Add to log'), findsNothing);
+      await tester.tap(find.text('Quote this post'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.longPressAt(tester.getTopLeft(card) + const Offset(5, 15));
+      await tester.pump(const Duration(milliseconds: 400));
+      var copied = false;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') copied = true;
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      await auth.signOut();
+      await tester.pump();
+      await tester.tap(find.text('Copy text'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(copied, isFalse);
+      expect(find.text('Room locked.'), findsOneWidget);
+      expect(find.text('A story post'), findsNothing);
+      expect(find.byType(SuperEditorBox), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('room can edit the same post again after saving', (tester) async {
+    tester.view.physicalSize = const Size(800, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await auth.createUserWithEmailAndPassword(
+      email: 'room@example.invalid',
+      password: 'password',
+    );
+    var post = RPPost(
+      id: 'mine',
+      author: 'Me',
+      isUser: true,
+      content: 'Original post',
+      quotedContent: 'Quoted text',
+      timestamp: DateTime(2026),
+    );
+    MigrationRoomSnapshot snapshot() => MigrationRoomSnapshot(
+      posts: [post],
+      chapters: const ['Prelude'],
+      postChapters: const {},
+      postVersions: {
+        'mine': StagedPostVersion(
+          revision: 1,
+          createdAt: Timestamp.fromDate(DateTime(2026)),
+          contentIv: 'iv',
+        ),
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RPRoomScreen.migration(
+          sessionId: 'room',
+          title: 'Story',
+          migration: MigrationRoomAdapter(
+            auth: auth,
+            accountUid: auth.currentUser!.uid,
+            initial: snapshot(),
+            refresh: () async => snapshot(),
+            send: (_, _, _, _) async {},
+            runsForEdit: (_) => [],
+            edit: (_, _, text, _) async {
+              post = RPPost(
+                id: 'mine',
+                author: 'Me',
+                isUser: true,
+                content: text,
+                quotedContent: 'Quoted text',
+                timestamp: DateTime(2026),
+              );
+            },
+            delete: (_, _) async {},
+            openOoc: () async {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('migration-open-editor')));
+    await tester.pump();
+    tester
+        .state<SuperEditorBoxState>(find.byType(SuperEditorBox))
+        .setText('Draft');
+    await tester.pump();
+    final header = find.byKey(const ValueKey('migration-post-header-mine'));
+    await tester.ensureVisible(header);
+    await tester.longPress(header);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('Edit post'));
+    await tester.pump(const Duration(milliseconds: 400));
+    tester
+        .state<SuperEditorBoxState>(find.byType(SuperEditorBox))
+        .setText('Edited');
+    await tester.pump();
+    await tester.tap(find.text('Save').last);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+      tester.state<SuperEditorBoxState>(find.byType(SuperEditorBox)).plainText,
+      'Draft',
+    );
+    await tester.ensureVisible(header);
+    await tester.longPress(header);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Edit post'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   test('registers atomically and signs back in to the same account', () async {
@@ -540,7 +777,7 @@ void main() {
   );
 
   test('reports failed profile setup and allows a retry', () async {
-    firestore.failNextTransaction = true;
+    firestore.failNextBatch = true;
     await expectLater(
       service.register(
         email: 'user@example.invalid',
@@ -555,6 +792,30 @@ void main() {
     expect(account.uid, auth.currentUser!.uid);
   });
 
+  test(
+    'concurrent name reservation cannot overwrite an existing account',
+    () async {
+      await service.createCredentials(
+        email: 'writer@example.invalid',
+        password: 'password',
+        name: 'Writer',
+      );
+      firestore.beforeBatchCommit = () {
+        firestore.documents['names_v2/writer'] = {'code': 'LR-ABCD-EFGH'};
+        firestore.beforeBatchCommit = null;
+      };
+      await expectLater(
+        service.completeRegistration('Writer'),
+        throwsA(isA<NameUnavailable>()),
+      );
+      expect(firestore.documents['names_v2/writer'], {'code': 'LR-ABCD-EFGH'});
+      expect(
+        firestore.documents['accounts_v2/${auth.currentUser!.uid}'],
+        isNull,
+      );
+    },
+  );
+
   test('refuses to operate on a non-demo Firebase project', () {
     final app = _App('production-project');
     expect(
@@ -562,6 +823,103 @@ void main() {
       throwsStateError,
     );
   });
+
+  test('app account service supports email registration and sign-in', () async {
+    final app = _App('production-project');
+    final appAuth = _Auth(app);
+    final appFirestore = _Firestore(app);
+    final accounts = AccountService(auth: appAuth, firestore: appFirestore);
+    final registered = await accounts.register(
+      email: 'writer@example.invalid',
+      password: 'password',
+      name: 'Writer',
+    );
+    await appAuth.signOut();
+    final signedIn = await accounts.signIn(
+      email: 'writer@example.invalid',
+      password: 'password',
+    );
+    expect(signedIn.uid, registered.uid);
+    expect(signedIn.code, registered.code);
+    expect(signedIn.name, 'Writer');
+  });
+
+  test(
+    'verified registration waits for email and records the marker',
+    () async {
+      final app = _App('production-project');
+      final appAuth = _Auth(app);
+      final appFirestore = _Firestore(app);
+      final accounts = AccountService(auth: appAuth, firestore: appFirestore);
+      await accounts.createCredentials(
+        email: 'writer@example.invalid',
+        password: 'password',
+        name: 'Writer',
+      );
+      await accounts.saveRegistrationName(' Writer ');
+      expect(appAuth.currentUser!.displayName, 'Writer');
+      await expectLater(
+        accounts.completeRegistration('Writer', requireVerifiedEmail: true),
+        throwsStateError,
+      );
+      expect(appFirestore.documents, isEmpty);
+      (appAuth.currentUser! as _User).emailVerified = true;
+      final account = await accounts.completeRegistration(
+        'Writer',
+        requireVerifiedEmail: true,
+      );
+      expect(appFirestore.documents['accounts_v2/${account.uid}'], {
+        'code': account.code,
+        'verifiedEmailAtCreation': true,
+      });
+    },
+  );
+
+  test('app account service rejects mismatched Firebase projects', () {
+    expect(
+      () => AccountService(
+        auth: _Auth(_App('project-one')),
+        firestore: _Firestore(_App('project-two')),
+      ),
+      throwsStateError,
+    );
+  });
+
+  test(
+    'app identity service unlocks only with the account password and PIN',
+    () async {
+      final app = _App('production-project');
+      final appAuth = _Auth(app);
+      final appFirestore = _Firestore(app);
+      await AccountService(auth: appAuth, firestore: appFirestore).register(
+        email: 'writer@example.invalid',
+        password: 'password',
+        name: 'Writer',
+      );
+      final identities = IdentityService(
+        auth: appAuth,
+        firestore: appFirestore,
+      );
+      await identities.initialize(pin: '123456', password: 'password');
+      final identity = await identities.unlock(
+        pin: '123456',
+        password: 'password',
+      );
+      expect((await identity.extractPublicKey()).bytes, hasLength(32));
+      await expectLater(
+        identities.unlock(pin: '123456', password: 'wrong-password'),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+      await expectLater(
+        identities.unlock(pin: '654321', password: 'password'),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+      expect(
+        () => StagedIdentityService(auth: appAuth, firestore: appFirestore),
+        throwsStateError,
+      );
+    },
+  );
 
   test('refuses to combine Firebase projects', () {
     expect(
@@ -588,7 +946,7 @@ void main() {
       );
       final profilePath = 'profiles_v2/${account.code}';
       final identityPath = 'private_v2/${account.uid}/data/identity';
-      firestore.failNextTransaction = true;
+      firestore.failNextBatch = true;
       await expectLater(
         identities.initialize(pin: '123456', password: 'password'),
         throwsA(isA<FirebaseException>()),
@@ -669,6 +1027,29 @@ void main() {
       await identities.unlock(pin: '111111', password: 'new-password');
     },
   );
+
+  test('concurrent identity setup never overwrites existing keys', () async {
+    final account = await service.register(
+      email: 'alice@example.invalid',
+      password: 'password',
+      name: 'Alice',
+    );
+    final identities = StagedIdentityService(auth: auth, firestore: firestore);
+    final profilePath = 'profiles_v2/${account.code}';
+    final identityPath = 'private_v2/${account.uid}/data/identity';
+    final existing = {'publicKey': 'existing-key'};
+    firestore.beforeBatchCommit = () {
+      firestore.documents[identityPath] = existing;
+      firestore.documents[profilePath]!['publicKey'] = 'existing-key';
+      firestore.beforeBatchCommit = null;
+    };
+    await expectLater(
+      identities.initialize(pin: '123123', password: 'password'),
+      throwsStateError,
+    );
+    expect(firestore.documents[identityPath], existing);
+    expect(firestore.documents[profilePath]!['publicKey'], 'existing-key');
+  });
 
   test(
     'identity transaction conflicts surface without overwriting keys',
@@ -1313,6 +1694,10 @@ void main() {
     await tester.tap(find.text('Finish setup'));
     await tester.pumpAndSettle();
     expect(find.text('Set up encryption'), findsOneWidget);
+    expect(
+      find.textContaining('the one you used with your email'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('demo reauthenticates without deleting a device key', (

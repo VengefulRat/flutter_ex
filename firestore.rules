@@ -1,0 +1,729 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Legacy access is denied; not all app features have been migrated.
+    function passwordAuthenticated() {
+      return request.auth != null &&
+        request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    function passwordUser() {
+      return passwordAuthenticated() &&
+        (request.auth.token.get('email_verified', false) == true ||
+          (exists(account(request.auth.uid)) &&
+            !get(account(request.auth.uid)).data.keys().hasAny(['verifiedEmailAtCreation'])));
+    }
+
+    function owner(uid) {
+      return passwordUser() && request.auth.uid == uid;
+    }
+
+    function recentlyAuthenticated() {
+      return passwordUser() &&
+        request.auth.token.auth_time is int &&
+        timestamp.value(request.auth.token.auth_time * 1000) <= request.time &&
+        timestamp.value(request.auth.token.auth_time * 1000) > request.time - duration.value(5, 'm');
+    }
+
+    function account(uid) {
+      return /databases/$(database)/documents/accounts_v2/$(uid);
+    }
+
+    function profile(code) {
+      return /databases/$(database)/documents/profiles_v2/$(code);
+    }
+
+    function nameEntry(name) {
+      return /databases/$(database)/documents/names_v2/$(name);
+    }
+
+    function identity(uid) {
+      return /databases/$(database)/documents/private_v2/$(uid)/data/identity;
+    }
+
+    function interest(id) {
+      return /databases/$(database)/documents/interests_v2/$(id);
+    }
+
+    function session(id) {
+      return /databases/$(database)/documents/sessions_v2/$(id);
+    }
+
+    function sessionPost(id, postId) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/posts/$(postId);
+    }
+
+    function sessionOoc(id, messageId) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/ooc/$(messageId);
+    }
+
+    function notification(id) {
+      return /databases/$(database)/documents/notifications_v2/$(id);
+    }
+
+    function restore(id) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/restore/state;
+    }
+
+    function restorePost(id, postId) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/restore/state/posts/$(postId);
+    }
+
+    function restoreMetadata(id, chunkId) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/restore/state/metadata/$(chunkId);
+    }
+
+    function roomKey(id, code) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/keys/$(code);
+    }
+
+    function postGuard(id) {
+      return /databases/$(database)/documents/sessions_v2/$(id)/write_guards/posts;
+    }
+
+    function registeredUser() {
+      return passwordUser() && exists(account(request.auth.uid));
+    }
+
+    function userCode() {
+      return get(account(request.auth.uid)).data.code;
+    }
+
+    function participant(data) {
+      return registeredUser() && userCode() in data.participants;
+    }
+
+    function validId(id) {
+      return id is string && id.matches('^[a-zA-Z0-9_-]{1,128}$');
+    }
+
+    function validCode(code) {
+      return code is string && code.matches('^LR-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$');
+    }
+
+    function validName(name) {
+      return name is string && name.matches('^[a-z0-9_-]{2,24}$');
+    }
+
+    function validProfile(code, data) {
+      return data.keys().hasOnly([
+        'uid', 'code', 'displayName', 'displayNameOriginal', 'isDiscoverable', 'publicKey',
+        'bio', 'avatarUrl', 'writingStyle', 'postFrequency', 'lastSeen',
+        'accentColor', 'bgTint', 'borderStyle', 'tags', 'requestCardSeed',
+        'requestCardGlow', 'requestCardOrnate', 'requestCardDense',
+        'requestCardFoil', 'requestCardFoilLevel'
+        ]) &&
+        data.keys().hasAll([
+          'uid', 'code', 'displayName', 'displayNameOriginal', 'isDiscoverable'
+        ]) &&
+        data.uid is string &&
+        data.code == code &&
+        validCode(code) &&
+        validName(data.displayName) &&
+        data.displayNameOriginal is string &&
+        data.displayNameOriginal.lower() == data.displayName &&
+        data.isDiscoverable is bool &&
+        data.get('bio', '') is string &&
+        (data.get('avatarUrl', null) == null || data.avatarUrl is string) &&
+        data.get('writingStyle', '') is string &&
+        data.get('postFrequency', '') is string &&
+        data.get('accentColor', 0) is int &&
+        data.get('bgTint', 0) is int &&
+        data.get('borderStyle', 'solid') in ['solid', 'double_', 'dashed', 'glow'] &&
+        data.get('tags', []) is list &&
+        data.get('requestCardSeed', 7) is int &&
+        data.get('requestCardGlow', true) is bool &&
+        data.get('requestCardOrnate', true) is bool &&
+        data.get('requestCardDense', false) is bool &&
+        data.get('requestCardFoil', true) is bool &&
+        data.get('requestCardFoilLevel', 0.6) is number &&
+        data.get('requestCardFoilLevel', 0.6) >= 0.0 &&
+        data.get('requestCardFoilLevel', 0.6) <= 1.0 &&
+        (data.get('lastSeen', null) == null || data.lastSeen is timestamp) &&
+        (!data.keys().hasAny(['publicKey']) ||
+          (data.publicKey is string && data.publicKey.matches('^[A-Za-z0-9+/]{43}=$')));
+    }
+
+    function validIdentity(data) {
+      return data.keys().hasOnly(['publicKey', 'pinEnvelope', 'recoveryEnvelope']) &&
+        data.keys().hasAll(['publicKey', 'pinEnvelope', 'recoveryEnvelope']) &&
+        data.publicKey is string &&
+        data.publicKey.matches('^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$') &&
+        data.pinEnvelope is map &&
+        data.pinEnvelope.keys().hasOnly(['version', 'salt', 'nonce', 'ciphertext']) &&
+        data.pinEnvelope.keys().hasAll(['version', 'salt', 'nonce', 'ciphertext']) &&
+        data.pinEnvelope.version is int &&
+        data.pinEnvelope.version == 2 &&
+        data.pinEnvelope.salt is string &&
+        data.pinEnvelope.salt.matches('^[A-Za-z0-9+/]{21}[AQgw]==$') &&
+        data.pinEnvelope.nonce is string &&
+        data.pinEnvelope.nonce.matches('^[A-Za-z0-9+/]{16}$') &&
+        data.pinEnvelope.ciphertext is string &&
+        data.pinEnvelope.ciphertext.matches('^[A-Za-z0-9+/]{64}$') &&
+        data.recoveryEnvelope is map &&
+        data.recoveryEnvelope.keys().hasOnly(['version', 'nonce', 'ciphertext']) &&
+        data.recoveryEnvelope.keys().hasAll(['version', 'nonce', 'ciphertext']) &&
+        data.recoveryEnvelope.version is int &&
+        data.recoveryEnvelope.version == 1 &&
+        data.recoveryEnvelope.nonce is string &&
+        data.recoveryEnvelope.nonce.matches('^[A-Za-z0-9+/]{16}$') &&
+        data.recoveryEnvelope.ciphertext is string &&
+        data.recoveryEnvelope.ciphertext.matches('^[A-Za-z0-9+/]{64}$');
+    }
+
+    match /accounts_v2/{uid} {
+      allow get: if passwordAuthenticated() && request.auth.uid == uid;
+      allow create: if owner(uid) &&
+        request.auth.token.get('email_verified', false) == true &&
+        request.resource.data.keys().hasOnly(['code', 'verifiedEmailAtCreation']) &&
+        request.resource.data.keys().hasAll(['code', 'verifiedEmailAtCreation']) &&
+        request.resource.data.verifiedEmailAtCreation == true &&
+        validCode(request.resource.data.code) &&
+        getAfter(profile(request.resource.data.code)).data.uid == uid;
+    }
+
+    match /profiles_v2/{code} {
+      allow get: if passwordUser();
+      allow list: if passwordUser() && resource.data.isDiscoverable == true;
+      allow create: if passwordUser() &&
+        validProfile(code, request.resource.data) &&
+        !request.resource.data.keys().hasAny(['publicKey']) &&
+        request.resource.data.uid == request.auth.uid &&
+        getAfter(account(request.auth.uid)).data.code == code &&
+        getAfter(nameEntry(request.resource.data.displayName)).data.code == code;
+      allow update: if owner(resource.data.uid) &&
+        validProfile(code, request.resource.data) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.displayName == resource.data.displayName &&
+        (
+          (!resource.data.keys().hasAny(['publicKey']) &&
+            (!request.resource.data.keys().hasAny(['publicKey']) ||
+              (recentlyAuthenticated() &&
+                getAfter(identity(request.auth.uid)).data.publicKey == request.resource.data.publicKey))) ||
+          (resource.data.keys().hasAny(['publicKey']) &&
+            request.resource.data.get('publicKey', null) == resource.data.publicKey)
+        );
+    }
+
+    match /names_v2/{name} {
+      allow get: if passwordUser();
+      allow create: if passwordUser() &&
+        validName(name) &&
+        request.resource.data.keys().hasOnly(['code']) &&
+        request.resource.data.keys().hasAll(['code']) &&
+        validCode(request.resource.data.code) &&
+        getAfter(profile(request.resource.data.code)).data.uid == request.auth.uid &&
+        getAfter(profile(request.resource.data.code)).data.displayName == name &&
+        getAfter(account(request.auth.uid)).data.code == request.resource.data.code;
+    }
+
+    match /private_v2/{uid}/{category}/{document=**} {
+      allow read: if owner(uid);
+      allow write: if owner(uid) &&
+        !(category == 'data' && document == /identity) &&
+        !(category in ['diary_secure_v2', 'worlds_secure_v2', 'characters_secure_v2', 'drafts_secure_v2']);
+    }
+
+    match /private_v2/{uid}/{category}/{id} {
+      function validPrivateRecord(data) {
+        return data.keys().hasOnly(['revision', 'opId', 'deleted', 'cipher', 'iv']) &&
+          data.keys().hasAll(['revision', 'opId', 'deleted']) &&
+          data.revision is int &&
+          validId(data.opId) &&
+          data.deleted is bool &&
+          (data.deleted
+            ? !data.keys().hasAny(['cipher', 'iv'])
+            : data.keys().hasAll(['cipher', 'iv']) &&
+              data.cipher is string && data.iv is string);
+      }
+
+      allow create: if owner(uid) &&
+        category in ['diary_secure_v2', 'worlds_secure_v2', 'characters_secure_v2', 'drafts_secure_v2'] &&
+        validPrivateRecord(request.resource.data) &&
+        request.resource.data.revision == 1;
+      allow update: if owner(uid) &&
+        category in ['diary_secure_v2', 'worlds_secure_v2', 'characters_secure_v2', 'drafts_secure_v2'] &&
+        validPrivateRecord(request.resource.data) &&
+        resource.data.revision is int &&
+        request.resource.data.revision == resource.data.revision + 1;
+    }
+
+    match /private_v2/{uid}/data/identity {
+      allow create: if owner(uid) && recentlyAuthenticated() &&
+        exists(account(uid)) &&
+        validIdentity(request.resource.data) &&
+        getAfter(profile(get(account(uid)).data.code)).data.uid == uid &&
+        getAfter(profile(get(account(uid)).data.code)).data.publicKey == request.resource.data.publicKey;
+      allow update: if owner(uid) && recentlyAuthenticated() &&
+        validIdentity(request.resource.data) &&
+        request.resource.data.publicKey == resource.data.publicKey;
+    }
+
+    match /interests_v2/{id} {
+      allow read: if registeredUser() &&
+        (resource.data.fromCode == userCode() || resource.data.toCode == userCode());
+      allow create: if registeredUser() &&
+        validId(id) &&
+        request.resource.data.keys().hasOnly(['fromCode', 'toCode', 'status']) &&
+        request.resource.data.keys().hasAll(['fromCode', 'toCode', 'status']) &&
+        request.resource.data.fromCode == userCode() &&
+        validCode(request.resource.data.toCode) &&
+        request.resource.data.toCode != userCode() &&
+        exists(profile(request.resource.data.toCode)) &&
+        request.resource.data.status == 'pending';
+      allow update: if registeredUser() &&
+        resource.data.toCode == userCode() &&
+        resource.data.status == 'pending' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'sessionId']) &&
+        (
+          (request.resource.data.status == 'declined' &&
+            !request.resource.data.keys().hasAny(['sessionId'])) ||
+          (request.resource.data.status == 'accepted' &&
+            validId(request.resource.data.sessionId) &&
+            !exists(session(request.resource.data.sessionId)) &&
+            getAfter(session(request.resource.data.sessionId)).data.requestId == id)
+        );
+    }
+
+    match /notifications_v2/{notificationId} {
+        allow read: if registeredUser() &&
+          resource.data.toCode == userCode();
+        allow create: if registeredUser() &&
+          validId(notificationId) &&
+          request.resource.data.keys().hasOnly([
+            'toCode', 'requestId', 'sessionId', 'type', 'title', 'subtitle',
+            'read', 'createdAt'
+          ]) &&
+          request.resource.data.keys().hasAll([
+            'toCode', 'requestId', 'sessionId', 'type', 'title', 'subtitle',
+            'read', 'createdAt'
+          ]) &&
+          request.resource.data.toCode is string &&
+          validCode(request.resource.data.toCode) &&
+          validId(request.resource.data.requestId) &&
+          (request.resource.data.sessionId == null ||
+            validId(request.resource.data.sessionId)) &&
+          request.resource.data.read == false &&
+          request.resource.data.createdAt is timestamp &&
+          (
+            (
+              request.resource.data.type == 'interest' &&
+              notificationId == request.resource.data.requestId &&
+              request.resource.data.sessionId == null &&
+              request.resource.data.toCode != userCode() &&
+              !exists(interest(notificationId)) &&
+              request.resource.data.title == 'New room invitation' &&
+              request.resource.data.subtitle == 'You have received a room invitation.' &&
+              getAfter(interest(notificationId)).data.fromCode == userCode() &&
+              getAfter(interest(notificationId)).data.toCode == request.resource.data.toCode &&
+              getAfter(interest(notificationId)).data.status == 'pending'
+            ) ||
+            (
+              request.resource.data.type == 'accepted' &&
+              notificationId != request.resource.data.requestId &&
+              request.resource.data.toCode != userCode() &&
+              request.resource.data.sessionId ==
+                getAfter(interest(request.resource.data.requestId)).data.sessionId &&
+              request.resource.data.title == 'Invitation accepted' &&
+              request.resource.data.subtitle == 'Your room invitation was accepted.' &&
+              get(interest(request.resource.data.requestId)).data.status == 'pending' &&
+              get(interest(request.resource.data.requestId)).data.toCode == userCode() &&
+              getAfter(interest(request.resource.data.requestId)).data.status == 'accepted' &&
+              getAfter(interest(request.resource.data.requestId)).data.toCode == userCode() &&
+              request.resource.data.toCode ==
+                get(interest(request.resource.data.requestId)).data.fromCode &&
+              validId(getAfter(interest(request.resource.data.requestId)).data.sessionId) &&
+              getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.requestId == request.resource.data.requestId &&
+              getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.participants.size() == 2 &&
+              userCode() in getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.participants &&
+              request.resource.data.toCode in getAfter(session(
+                getAfter(interest(request.resource.data.requestId)).data.sessionId
+              )).data.participants
+            ) ||
+            (
+              request.resource.data.type == 'rp_post' &&
+              request.resource.data.toCode != userCode() &&
+              request.resource.data.title == 'New room post' &&
+              request.resource.data.subtitle == 'A participant shared a new post.' &&
+              request.resource.data.sessionId is string &&
+              get(session(request.resource.data.sessionId)).data.participants.size() == 2 &&
+              userCode() in get(session(request.resource.data.sessionId)).data.participants &&
+              request.resource.data.toCode in
+                get(session(request.resource.data.sessionId)).data.participants &&
+              !exists(sessionPost(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )) &&
+              getAfter(sessionPost(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.authorCode == userCode() &&
+              getAfter(sessionPost(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.encrypted == true
+            ) ||
+            (
+              request.resource.data.type == 'ooc_message' &&
+              notificationId == request.resource.data.requestId &&
+              request.resource.data.toCode != userCode() &&
+              request.resource.data.title == 'New OOC message' &&
+              request.resource.data.subtitle == 'A participant sent an OOC message.' &&
+              request.resource.data.sessionId is string &&
+              get(session(request.resource.data.sessionId)).data.participants.size() == 2 &&
+              userCode() in get(session(request.resource.data.sessionId)).data.participants &&
+              request.resource.data.toCode in
+                get(session(request.resource.data.sessionId)).data.participants &&
+              !exists(sessionOoc(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )) &&
+              getAfter(sessionOoc(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.authorCode == userCode() &&
+              getAfter(sessionOoc(
+                request.resource.data.sessionId,
+                request.resource.data.requestId
+              )).data.encrypted == true
+            ) ||
+            (
+              request.resource.data.type == 'security_warning' &&
+              notificationId == request.resource.data.requestId &&
+              request.resource.data.sessionId == null &&
+              request.resource.data.toCode == userCode() &&
+              request.resource.data.title == 'Repeated device PIN failures' &&
+              request.resource.data.subtitle ==
+                'Several incorrect PIN attempts were made on this device.'
+            )
+          );
+        allow update: if registeredUser() &&
+          resource.data.toCode == userCode() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+          request.resource.data.read == true;
+        allow delete: if registeredUser() &&
+          resource.data.toCode == userCode();
+    }
+
+    match /sessions_v2/{id} {
+      function member() {
+        return participant(get(session(id)).data);
+      }
+
+      function optionalText(data, field) {
+        return data.get(field, null) == null || data.get(field, null) is string;
+      }
+
+      function ciphertext(text) {
+        return text is string && text.size() >= 24 &&
+          text.size() % 4 == 0 && text.matches('^[A-Za-z0-9+/]+={0,2}$');
+      }
+
+      function nonce(iv) {
+        return iv is string && iv.matches('^[A-Za-z0-9+/]{16}$');
+      }
+
+      function encryptedPair(data, field, ivField) {
+        let text = data.get(field, null);
+        let iv = data.get(ivField, null);
+        return (text == null && iv == null) ||
+          (ciphertext(text) && nonce(iv));
+      }
+
+      function validPost(data) {
+        return data.keys().hasOnly([
+            'authorCode', 'authorName', 'content', 'contentIv', 'contentRuns',
+            'contentRunsIv', 'quotedContent', 'quotedContentIv', 'quotedPostId',
+            'quotedAuthor', 'characterName', 'locationName', 'textColor',
+            'chapter', 'createdAt', 'edited', 'editedAt', 'encrypted', 'revision'
+          ]) &&
+          data.keys().hasAll([
+            'authorCode', 'authorName', 'content', 'contentIv', 'createdAt', 'encrypted'
+          ]) &&
+          data.authorCode is string &&
+          data.authorName is string &&
+          ciphertext(data.content) &&
+          nonce(data.contentIv) &&
+          data.encrypted == true &&
+          data.createdAt is timestamp &&
+          encryptedPair(data, 'quotedContent', 'quotedContentIv') &&
+          encryptedPair(data, 'contentRuns', 'contentRunsIv') &&
+          optionalText(data, 'quotedPostId') &&
+          optionalText(data, 'quotedAuthor') &&
+          optionalText(data, 'characterName') &&
+          optionalText(data, 'locationName') &&
+          optionalText(data, 'chapter') &&
+          (data.get('textColor', null) == null || data.get('textColor', null) is int) &&
+          (data.get('edited', null) == null || data.get('edited', null) is bool) &&
+          (data.get('editedAt', null) == null || data.get('editedAt', null) is timestamp) &&
+          (!('revision' in data) ||
+            (data.revision is int && data.revision >= 0 && data.revision <= 9007199254740991));
+      }
+
+      function validOocMessage(data) {
+        return data.keys().hasOnly([
+            'authorCode', 'authorName', 'content', 'contentIv', 'encrypted', 'createdAt'
+          ]) &&
+          data.keys().hasAll([
+            'authorCode', 'authorName', 'content', 'contentIv', 'encrypted', 'createdAt'
+          ]) &&
+          data.authorCode is string &&
+          data.authorName is string &&
+          ciphertext(data.content) &&
+          nonce(data.contentIv) &&
+          data.encrypted == true &&
+          data.createdAt is timestamp;
+      }
+
+      function validRoomChapter(chapterId, data) {
+        return data.keys().hasOnly(['name']) &&
+          data.keys().hasAll(['name']) &&
+          data.name is string &&
+          data.name.matches('^[A-Za-z0-9]([A-Za-z0-9 ._-]{0,78}[A-Za-z0-9._-])?$') &&
+          chapterId == data.name.lower();
+      }
+
+      function validSharedItem(data) {
+        return data.keys().hasOnly(['revision', 'opId', 'deleted', 'cipher', 'iv']) &&
+          data.keys().hasAll(['revision', 'opId', 'deleted']) &&
+          data.revision is int &&
+          validId(data.opId) &&
+          data.deleted is bool &&
+          (data.deleted
+            ? !data.keys().hasAny(['cipher', 'iv'])
+            : data.keys().hasAll(['cipher', 'iv']) &&
+              ciphertext(data.cipher) && nonce(data.iv));
+      }
+
+      function validRoomKey(data) {
+        return data.keys().hasOnly(['version', 'ephemeralPublicKey', 'nonce', 'ciphertext']) &&
+          data.keys().hasAll(['version', 'ephemeralPublicKey', 'nonce', 'ciphertext']) &&
+          data.version is int && data.version == 1 &&
+          data.ephemeralPublicKey is string &&
+          data.ephemeralPublicKey.matches('^[A-Za-z0-9+/]{43}=$') &&
+          nonce(data.nonce) &&
+          data.ciphertext is string &&
+          data.ciphertext.matches('^[A-Za-z0-9+/]{64}$');
+      }
+
+      function normalWritesAllowed() {
+        return !exists(restore(id)) ||
+          get(restore(id)).data.status in ['completed', 'rejected', 'cancelled'];
+      }
+
+      function checkingImporter() {
+        return exists(restore(id)) &&
+          get(restore(id)).data.status == 'uploading' &&
+          get(restore(id)).data.importerCode == userCode();
+      }
+
+      function postGuardAdvanced() {
+        return existsAfter(postGuard(id)) &&
+          getAfter(postGuard(id)).data.revision ==
+            (exists(postGuard(id)) ? get(postGuard(id)).data.revision + 1 : 1);
+      }
+
+      function publishingImporter() {
+        return exists(restore(id)) &&
+          get(restore(id)).data.status == 'approved' &&
+          get(restore(id)).data.importerCode == userCode();
+      }
+
+      allow read: if participant(resource.data);
+      allow create: if registeredUser() &&
+        validId(id) &&
+        request.resource.data.keys().hasOnly(['requestId', 'participants']) &&
+        request.resource.data.keys().hasAll(['requestId', 'participants']) &&
+        validId(request.resource.data.requestId) &&
+        request.resource.data.participants is list &&
+        request.resource.data.participants.size() == 2 &&
+        get(interest(request.resource.data.requestId)).data.status == 'pending' &&
+        getAfter(interest(request.resource.data.requestId)).data.status == 'accepted' &&
+        getAfter(interest(request.resource.data.requestId)).data.sessionId == id &&
+        getAfter(interest(request.resource.data.requestId)).data.toCode == userCode() &&
+        getAfter(interest(request.resource.data.requestId)).data.fromCode in request.resource.data.participants &&
+        getAfter(interest(request.resource.data.requestId)).data.toCode in request.resource.data.participants;
+      allow update: if member() && normalWritesAllowed() &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['cardCipher', 'cardIv', 'cardRevision']) &&
+        request.resource.data.keys().hasAll(['cardCipher', 'cardIv', 'cardRevision']) &&
+        ciphertext(request.resource.data.cardCipher) &&
+        nonce(request.resource.data.cardIv) &&
+        resource.data.get('cardRevision', 0) is int &&
+        request.resource.data.cardRevision is int &&
+        request.resource.data.cardRevision == resource.data.get('cardRevision', 0) + 1 &&
+        exists(roomKey(id, resource.data.participants[0])) &&
+        exists(roomKey(id, resource.data.participants[1]));
+
+      match /keys/{code} {
+        allow read: if member() && code in get(session(id)).data.participants;
+        allow create: if member() &&
+          code in get(session(id)).data.participants &&
+          validRoomKey(request.resource.data) &&
+          !exists(restore(id)) &&
+          !exists(roomKey(id, get(session(id)).data.participants[0])) &&
+          !exists(roomKey(id, get(session(id)).data.participants[1])) &&
+          validRoomKey(getAfter(roomKey(id, get(session(id)).data.participants[0])).data) &&
+          validRoomKey(getAfter(roomKey(id, get(session(id)).data.participants[1])).data) &&
+          get(profile(get(session(id)).data.participants[0])).data.publicKey is string &&
+          get(profile(get(session(id)).data.participants[1])).data.publicKey is string;
+      }
+
+      match /posts/{postId} {
+        allow read: if member() &&
+          (normalWritesAllowed() || checkingImporter() || publishingImporter());
+        allow create: if member() &&
+          validPost(request.resource.data) &&
+          (
+            (normalWritesAllowed() &&
+              postGuardAdvanced() &&
+              request.resource.data.get('revision', 0) == 0 &&
+              exists(roomKey(id, get(session(id)).data.participants[0])) &&
+              exists(roomKey(id, get(session(id)).data.participants[1])) &&
+              request.resource.data.authorCode == userCode() &&
+              request.resource.data.authorName == get(profile(userCode())).data.displayNameOriginal) ||
+            (publishingImporter() &&
+              request.resource.data == get(restorePost(id, postId)).data)
+          );
+        allow update: if member() &&
+          normalWritesAllowed() &&
+          resource.data.authorCode == userCode() &&
+          validPost(request.resource.data) &&
+          request.resource.data.revision == resource.data.get('revision', 0) + 1 &&
+          request.resource.data.contentIv != resource.data.contentIv &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'content', 'contentIv', 'contentRuns', 'contentRunsIv',
+            'textColor', 'edited', 'editedAt', 'revision'
+          ]);
+        allow delete: if member() &&
+          normalWritesAllowed() &&
+          resource.data.authorCode == userCode();
+      }
+
+      match /ooc/{messageId} {
+        allow read: if member() && normalWritesAllowed();
+        allow create: if member() &&
+          normalWritesAllowed() &&
+          validId(messageId) &&
+          validOocMessage(request.resource.data) &&
+          request.resource.data.authorCode == userCode() &&
+          request.resource.data.authorName ==
+            get(profile(userCode())).data.displayNameOriginal &&
+          exists(roomKey(id, get(session(id)).data.participants[0])) &&
+          exists(roomKey(id, get(session(id)).data.participants[1])) &&
+          existsAfter(notification(messageId)) &&
+          getAfter(notification(messageId)).data.toCode in
+            get(session(id)).data.participants &&
+          getAfter(notification(messageId)).data.toCode != userCode() &&
+          getAfter(notification(messageId)).data.requestId == messageId &&
+          getAfter(notification(messageId)).data.sessionId == id &&
+          getAfter(notification(messageId)).data.type == 'ooc_message';
+      }
+
+      match /room_chapters/{chapterId} {
+        allow read: if member() && normalWritesAllowed();
+        allow create: if member() &&
+          normalWritesAllowed() &&
+          validRoomChapter(chapterId, request.resource.data);
+      }
+
+      match /shared_items/{kind}/entries/{entryId} {
+        function canWrite() {
+          return member() && normalWritesAllowed() &&
+            kind in ['log', 'notes', 'characters', 'worlds', 'stats'] &&
+            validId(entryId) &&
+            (kind != 'stats' || entryId == userCode());
+        }
+
+        allow read: if member() && normalWritesAllowed() &&
+          kind in ['log', 'notes', 'characters', 'worlds', 'stats'];
+        allow create: if canWrite() && validSharedItem(request.resource.data) &&
+          request.resource.data.revision == 1;
+        allow update: if canWrite() && validSharedItem(request.resource.data) &&
+          resource.data.revision is int &&
+          request.resource.data.revision == resource.data.revision + 1;
+      }
+
+      match /write_guards/{guardId} {
+        allow read: if guardId == 'posts' && member();
+        allow create: if guardId == 'posts' && member() && normalWritesAllowed() &&
+          request.resource.data.keys().hasOnly(['revision']) &&
+          request.resource.data.revision == 1;
+        allow update: if guardId == 'posts' && member() && normalWritesAllowed() &&
+          request.resource.data.keys().hasOnly(['revision']) &&
+          resource.data.revision is int &&
+          request.resource.data.revision == resource.data.revision + 1 &&
+          request.resource.data.revision <= 9007199254740991;
+      }
+
+      match /story_metadata/{chunkId} {
+        allow read: if member() && (normalWritesAllowed() || publishingImporter());
+        allow create: if member() && publishingImporter() &&
+          request.resource.data == get(restoreMetadata(id, chunkId)).data;
+      }
+
+      match /restore/{restoreId} {
+        // Rules cannot count child documents; only a trusted service may
+        // complete a restore after comparing the frozen and published sets.
+        // Approval must carry the review version that the reviewer inspected.
+        allow read: if restoreId == 'state' && member();
+        // Only the trusted start function may create or restart a restore.
+        allow update: if restoreId == 'state' && member() &&
+          (
+            (resource.data.status == 'uploading' &&
+              resource.data.importerCode == userCode() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reviewVersion']) &&
+              request.resource.data.status == 'verifying' &&
+              request.resource.data.reviewVersion == resource.data.reviewVersion + 1) ||
+            (resource.data.status == 'verifying' &&
+              resource.data.importerCode == userCode() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+              request.resource.data.status == 'review') ||
+            (resource.data.status in ['uploading', 'verifying'] &&
+              resource.data.importerCode == userCode() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+              request.resource.data.status == 'cancelled') ||
+            (resource.data.status == 'review' &&
+              resource.data.reviewerCode == userCode() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'decisionVersion']) &&
+              request.resource.data.status in ['approved', 'rejected'] &&
+              request.resource.data.decisionVersion is int &&
+              request.resource.data.decisionVersion == resource.data.reviewVersion)
+          );
+
+        match /posts/{postId} {
+          allow read: if restoreId == 'state' && member();
+          allow create, update: if restoreId == 'state' && member() &&
+            get(restore(id)).data.status == 'uploading' &&
+            get(restore(id)).data.importerCode == userCode() &&
+            validPost(request.resource.data) &&
+            request.resource.data.authorCode in get(session(id)).data.participants;
+          allow delete: if restoreId == 'state' && member() &&
+            get(restore(id)).data.status == 'uploading' &&
+            get(restore(id)).data.importerCode == userCode();
+        }
+
+        match /metadata/{chunkId} {
+          allow read: if restoreId == 'state' && member();
+          allow create, update: if restoreId == 'state' && member() &&
+            chunkId.matches('^[0-9]{6}$') &&
+            get(restore(id)).data.status == 'uploading' &&
+            get(restore(id)).data.importerCode == userCode() &&
+            request.resource.data.keys().hasOnly(['cipher', 'iv']) &&
+            request.resource.data.keys().hasAll(['cipher', 'iv']) &&
+            ciphertext(request.resource.data.cipher) &&
+            nonce(request.resource.data.iv);
+          allow delete: if restoreId == 'state' && member() &&
+            get(restore(id)).data.status == 'uploading' &&
+            get(restore(id)).data.importerCode == userCode();
+        }
+      }
+    }
+  }
+}

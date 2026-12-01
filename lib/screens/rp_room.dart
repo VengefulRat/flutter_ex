@@ -15,21 +15,27 @@ import '../theme.dart';
 import '../widgets/shared.dart';
 import '../widgets/rp_tools.dart';
 import '../widgets/session_log.dart';
+import '../widgets/private_image.dart';
 import '../widgets/colour_picker.dart';
 import '../models/world.dart';
 import '../settings.dart';
 import '../services/firestore_service.dart';
 import '../services/room_post_writer.dart';
+import '../services/staged_room_post_writer.dart';
 import '../services/auth_service.dart';
+import '../services/private_library.dart';
+import '../services/secure_room_media.dart';
+import '../services/staged_room_key_service.dart';
 import '../services/crypto_service.dart';
 import '../services/rp_story_export.dart';
 import '../services/sound_service.dart';
 import 'package:flutter/foundation.dart'
-    show kIsWeb, defaultTargetPlatform, TargetPlatform;
+    show kDebugMode, kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'dart:ui' as ui;
 import '../widgets/holo_card_v2.dart';
 import '../widgets/card_frame.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/gestures.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -751,12 +757,83 @@ double _rpEditorScale() => appSettings.rpEditorSize == 'S'
     ? 1.35
     : 1.0;
 
+class MigrationRoomSnapshot {
+  const MigrationRoomSnapshot({
+    required this.posts,
+    required this.chapters,
+    required this.postChapters,
+    this.postVersions = const {},
+  });
+
+  final List<RPPost> posts;
+  final List<String> chapters;
+  final Map<String, String> postChapters;
+  final Map<String, StagedPostVersion> postVersions;
+}
+
+class MigrationRoomAdapter {
+  MigrationRoomAdapter({
+    required this.auth,
+    required this.accountUid,
+    required this.initial,
+    required this.refresh,
+    this.refreshOlder,
+    required this.send,
+    required this.runsForEdit,
+    required this.edit,
+    required this.delete,
+    required this.openOoc,
+    this.addChapter,
+    this.sendOoc,
+    this.production = false,
+  }) {
+    if (production) {
+      final user = auth.currentUser;
+      if (user == null || user.isAnonymous || user.uid != accountUid) {
+        throw StateError('The signed-in account changed.');
+      }
+    } else if (!kDebugMode ||
+        auth.app.name == '[DEFAULT]' ||
+        auth.app.options.projectId != 'demo-lore-migration') {
+      throw StateError('The migration room requires the local demo app.');
+    }
+  }
+
+  final FirebaseAuth auth;
+  final bool production;
+  final String accountUid;
+  final MigrationRoomSnapshot initial;
+  final Future<MigrationRoomSnapshot> Function() refresh;
+  final Future<MigrationRoomSnapshot> Function()? refreshOlder;
+  final Future<void> Function(
+    String text,
+    List<EditorRun>? runs,
+    String chapter,
+    RPPost? quote,
+  )
+  send;
+  final List<EditorRun> Function(RPPost post) runsForEdit;
+  final Future<void> Function(
+    RPPost post,
+    StagedPostVersion version,
+    String text,
+    List<EditorRun> runs,
+  )
+  edit;
+  final Future<void> Function(RPPost post, StagedPostVersion version) delete;
+  final Future<void> Function() openOoc;
+  final Future<void> Function(String text)? sendOoc;
+  final Future<({String name, bool created})> Function(String name)?
+  addChapter;
+}
+
 class RPRoomScreen extends StatefulWidget {
   final String partnerName;
   final String partnerCode;
   final String genre;
   final String sessionId;
   final String title;
+  final MigrationRoomAdapter? migration;
   const RPRoomScreen({
     super.key,
     required this.partnerName,
@@ -764,6 +841,16 @@ class RPRoomScreen extends StatefulWidget {
     required this.genre,
     this.sessionId = '',
     this.title = '',
+  }) : migration = null;
+
+  const RPRoomScreen.migration({
+    super.key,
+    required this.sessionId,
+    required this.title,
+    required MigrationRoomAdapter this.migration,
+    this.partnerName = 'Local demo',
+    this.partnerCode = '',
+    this.genre = 'LOCAL EMULATOR',
   });
 
   static String? openSessionId;
@@ -1165,13 +1252,27 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     );
   }
 
-  final _fs = FirestoreService();
+  late final _fs = FirestoreService();
   late final RoomPostWriter _postWriter = _fs;
-  final _auth = AuthService();
+  late final _auth = AuthService();
   StreamSubscription? _postsSub;
   StreamSubscription? _oocSub;
   StreamSubscription? _oocReadSub;
   bool _loadingPosts = true;
+  StreamSubscription<User?>? _migrationAuthSub;
+  String? _migrationError;
+  bool _migrationInvalidated = false;
+  bool _migrationNeedsRefresh = false;
+  bool _migrationDiscardConfirmed = false;
+  bool _migrationConfirming = false;
+  bool _migrationEditConflict = false;
+  bool _migrationCheckSentDraft = false;
+  bool _migrationCheckEdit = false;
+  bool _migrationCheckDelete = false;
+  StagedPostVersion? _migrationEditVersion;
+  Map<String, StagedPostVersion> _migrationPostVersions = {};
+  ({String text, List<EditorRun>? runs, String? quoteId, bool expanded})?
+  _migrationDraft;
 
   final _editorCtrl = TextEditingController();
   Key _boxKey = UniqueKey();
@@ -1266,7 +1367,9 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   final List<WorldEntry> _importedWorlds = [];
   final List<CharacterEntry> _importedCharacters = [];
   List<CharacterEntry> get _switcherCharacters =>
-      _importedCharacters.isNotEmpty ? _importedCharacters : _sandboxCharacters;
+      widget.migration != null || _importedCharacters.isNotEmpty
+          ? _importedCharacters
+          : _sandboxCharacters;
   List<WorldEntry> _sandboxWorlds = [];
   List<CharacterEntry> _sandboxCharacters = [];
 
@@ -1292,29 +1395,74 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   String? _activeLocation;
 
   bool _draftSaved = false;
+  PrivateLibrary? _secureDrafts;
+  bool _secureDraftReady = true;
+  bool _secureDraftEverLoaded = false;
+  bool _secureDraftExists = false;
+  int _secureDraftSavesInFlight = 0;
+  String? _secureDraftError;
+  String? _secureDraftId;
+  List<Map<String, dynamic>> _secureRoomDrafts = [];
+  Timer? _secureDraftTimer;
+  Future<void> _secureDraftTail = Future.value();
   static const _draftDebounce = Duration(milliseconds: 800);
   DateTime? _lastTyped;
   String _selectedText = '';
 
-  SessionLog get _log => SessionLog.forSession(
+  SessionLog get _log => _secureLog ?? SessionLog.forSession(
     widget.sessionId.isEmpty ? 'default' : widget.sessionId,
   );
+  SessionLog? _secureLog;
+  final Map<String, PrivateLibrary> _secureTools = {};
+  bool _secureToolsReady = false;
+  bool _secureToolsLoading = false;
+  String? _secureToolsError;
 
   @override
   void initState() {
-    RPRoomScreen.openSessionId = widget.sessionId;
     super.initState();
-    _loadChapters().then((_) {
-      if (mounted) setState(() {});
-    });
-    _sessionTitle = widget.title;
+    final migration = widget.migration;
+    if (migration == null) {
+      RPRoomScreen.openSessionId = widget.sessionId;
+      _loadChapters().then((_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      final user = migration.auth.currentUser;
+      if (user == null ||
+          user.isAnonymous ||
+          user.uid != migration.accountUid) {
+        _migrationInvalidated = true;
+        _migrationError =
+            'The signed-in account changed. Return and sign in again.';
+      } else {
+        _installMigrationSnapshot(migration.initial);
+      }
+      _migrationAuthSub = migration.auth.authStateChanges().listen(
+        (user) {
+          if (user == null ||
+              user.isAnonymous ||
+              user.uid != migration.accountUid) {
+            _invalidateMigration(
+              'The signed-in account changed. Return and sign in again.',
+            );
+          }
+        },
+        onError: (Object error) => _invalidateMigration(
+          'Could not monitor the signed-in account: $error',
+        ),
+      );
+    }
+    _sessionTitle = _migrationInvalidated ? '' : widget.title;
     _aiMoodEnabled = appSettings.aiMood;
     _displayMode = RPDisplayMode.values.firstWhere(
       (m) => m.name == appSettings.rpDisplayMode,
       orElse: () => RPDisplayMode.cards,
     );
     appSettings.addListener(_onSettingsChanged);
-    if (widget.sessionId.isNotEmpty && _sessionTitle.isEmpty) {
+    if (migration == null &&
+        widget.sessionId.isNotEmpty &&
+        _sessionTitle.isEmpty) {
       _loadSessionTitle();
     }
 
@@ -1352,28 +1500,42 @@ class _RPRoomScreenState extends State<RPRoomScreen>
         });
     _loadMoodShader();
     _initParticles();
-    _loadDraft();
+    if (migration == null) _loadDraft();
     _editorCtrl.addListener(_onEditorChanged);
+    if (migration?.production == true && !_migrationInvalidated) {
+      _secureDrafts = PrivateLibrary('drafts');
+      _secureLog = SessionLog.secure(widget.sessionId);
+      for (final kind in ['notes', 'stats', 'worlds', 'characters']) {
+        _secureTools[kind] = PrivateLibrary.sharedRoom(kind, widget.sessionId);
+      }
+      _secureDraftId = widget.sessionId;
+      _secureDraftReady = false;
+      _loadSecureDraft();
+      _loadSecureTools();
+    }
 
-    if (widget.sessionId.isNotEmpty) {
+    if (migration == null && widget.sessionId.isNotEmpty) {
       _subscribeToFirestore();
       _subscribeToStats();
       _log.load();
     }
-    _loadSandboxData();
+    if (migration == null) _loadSandboxData();
   }
 
   @override
   void dispose() {
     _moodHapticTimer?.cancel();
     _pulseCtrl.dispose();
-    if (RPRoomScreen.openSessionId == widget.sessionId) {
+    if (widget.migration == null &&
+        RPRoomScreen.openSessionId == widget.sessionId) {
       RPRoomScreen.openSessionId = null;
     }
     appSettings.removeListener(_onSettingsChanged);
     _selectionDebounce?.cancel();
+    _secureDraftTimer?.cancel();
     _editorCtrl.removeListener(_onEditorChanged);
     _postsSub?.cancel();
+    _migrationAuthSub?.cancel();
     _oocSub?.cancel();
     _oocReadSub?.cancel();
     _statsSub?.cancel();
@@ -1542,6 +1704,14 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   void _saveMyStats(StatBlock? block) {
     if (!mounted) return;
     setState(() => _myStats = block);
+    if (_secureTools.isNotEmpty) {
+      final code = _auth.secureAccount!.code;
+      final data = block == null
+          ? null
+          : {'id': code, ..._fs.statBlockToMap(block, includeUpdatedAt: false)};
+      _saveSecureTool('stats', code, data);
+      return;
+    }
     if (widget.sessionId.isEmpty) {
       return;
     }
@@ -1551,6 +1721,105 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     });
   }
 
+  Future<void> _loadSecureTools() async {
+      if (_secureToolsLoading || _secureTools.isEmpty) return;
+      _secureToolsLoading = true;
+      try {
+        final results = await Future.wait([
+          _secureTools['notes']!.load(),
+          _secureTools['stats']!.load(),
+          _secureTools['worlds']!.load(),
+          _secureTools['characters']!.load(),
+          PrivateLibrary('worlds').load(),
+          PrivateLibrary('characters').load(),
+        ]);
+        final notes = results[0].map((data) {
+          if (data['id'] is! String || data['content'] is! String ||
+              (data['contentDelta'] != null && data['contentDelta'] is! String) ||
+              (data['tag'] != null && data['tag'] is! String) ||
+              data['isPinned'] is! bool) {
+            throw const FormatException('Invalid shared note.');
+          }
+          return RPNote(
+            id: data['id'] as String,
+            content: data['content'] as String,
+            contentDelta: data['contentDelta'] as String?,
+            tag: data['tag'] as String?,
+            isPinned: data['isPinned'] as bool,
+          );
+        }).toList();
+        final ownCode = _auth.secureAccount!.code;
+        StatBlock? mine;
+        StatBlock? partner;
+        for (final data in results[1]) {
+          if (data['id'] == ownCode) {
+            mine = _fs.statBlockFromMap(data);
+          } else {
+            partner = _fs.statBlockFromMap(data);
+          }
+        }
+        final worlds = results[2].map(WorldEntry.fromJson).toList();
+        final characters = results[3].map(CharacterEntry.fromJson).toList();
+        final availableWorlds = results[4].map(WorldEntry.fromJson).toList();
+        final availableCharacters = results[5].map(CharacterEntry.fromJson).toList();
+        if (!mounted || _migrationInvalidated) return;
+        setState(() {
+          _notes..clear()..addAll(notes);
+          _myStats = mine;
+          _partnerStatsN.value = partner;
+          _importedWorlds..clear()..addAll(worlds);
+          _importedCharacters..clear()..addAll(characters);
+          _sandboxWorlds = availableWorlds;
+          _sandboxCharacters = availableCharacters;
+          _secureToolsReady = true;
+          _secureToolsError = null;
+        });
+      } catch (error) {
+        if (mounted && !_migrationInvalidated) {
+          setState(() => _secureToolsError = 'Could not sync room tools: $error');
+        }
+      } finally {
+        _secureToolsLoading = false;
+      }
+    }
+
+    Future<bool> _saveSecureTool(String kind, String id, Map<String, dynamic>? data) async {
+      try {
+        if (data == null) {
+          await _secureTools[kind]!.delete(id);
+        } else {
+          await _secureTools[kind]!.save(data);
+        }
+        return true;
+      } catch (error) {
+        if (mounted && !_migrationInvalidated) {
+          final message = 'Could not sync room $kind: $error';
+          setState(() => _secureToolsError = message);
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+        }
+        return false;
+      }
+    }
+
+    Future<String?> _shareRoomImage(String? reference) async {
+      if (reference == null || !reference.startsWith(PrivateLibraryImage.prefix)) {
+        return reference;
+      }
+      final account = _auth.secureAccount;
+      final identity = _auth.secureIdentity;
+      if (account == null || identity == null) throw StateError('Account locked.');
+      final bytes = await PrivateLibraryImage.load(reference);
+      final id = await SecureRoomMedia(
+        auth: FirebaseAuth.instance,
+        keys: StagedRoomKeyService.production(
+          auth: FirebaseAuth.instance, firestore: FirebaseFirestore.instance,
+        ),
+        identity: identity,
+        accountUid: account.uid,
+        sessionId: widget.sessionId,
+      ).upload(bytes);
+      return '${SecureRoomMedia.prefix}${widget.sessionId}:$id';
+    }
   Future<void> _loadSandboxData() async {
     final worlds = await SandboxStorage.loadWorlds();
     final chars = await SandboxStorage.loadCharacters();
@@ -1652,6 +1921,183 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     if (mounted) setState(() => _draftSaved = false);
   }
 
+  List<EditorRun>? _decodeDraftRuns(Object? raw, String text) {
+    if (raw == null) return null;
+    if (raw is! String) throw const FormatException('Invalid draft formatting.');
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) throw const FormatException('Invalid draft formatting.');
+    final runs = <EditorRun>[];
+    for (final value in decoded) {
+      if (value is! Map ||
+          value['text'] is! String ||
+          value['bold'] is! bool ||
+          value['italic'] is! bool ||
+          value['underline'] is! bool ||
+          value['color'] is! int ||
+          value['size'] is! num ||
+          (value['speaker'] != null && value['speaker'] is! String)) {
+        throw const FormatException('Invalid draft formatting.');
+      }
+      runs.add(EditorRun(
+        text: value['text'] as String,
+        bold: value['bold'] as bool,
+        italic: value['italic'] as bool,
+        underline: value['underline'] as bool,
+        color: value['color'] as int,
+        size: (value['size'] as num).toDouble(),
+        speaker: value['speaker'] as String?,
+      ));
+    }
+    if (runs.map((run) => run.text).join() != text.trim()) {
+      throw const FormatException('Draft formatting does not match its text.');
+    }
+    return runs;
+  }
+
+  void _applySecureDraft(Map<String, dynamic>? draft) {
+    final text = draft?['text'];
+    final chapter = draft?['chapter'];
+    final quote = draft?['quoteId'];
+    if (draft != null &&
+        (text is! String ||
+            chapter is! String ||
+            (quote != null && quote is! String))) {
+      throw const FormatException('Invalid room draft.');
+    }
+    final value = text as String? ?? '';
+    final runs = _decodeDraftRuns(draft?['runs'], value);
+    setState(() {
+      _secureDraftId = draft?['id'] as String? ?? widget.sessionId;
+      _secureDraftExists = draft != null;
+      _editorCtrl.text = value;
+      _pendingPlain = value;
+      _pendingRuns = runs;
+      _selectedChapter = chapter is String && _chapters.contains(chapter)
+          ? chapter
+          : _selectedChapter;
+      _quotingPostId = quote is String && _posts.any((post) => post.id == quote)
+          ? quote
+          : null;
+      _boxKey = UniqueKey();
+      _draftSaved = draft != null;
+      _secureDraftError = null;
+      _secureDraftReady = true;
+      _secureDraftEverLoaded = true;
+    });
+  }
+
+  Future<void> _loadSecureDraft() async {
+    try {
+      final all = await _secureDrafts!.load();
+      final drafts = all.where((draft) => draft['roomId'] == widget.sessionId).toList();
+      for (final draft in drafts) {
+        if (draft['id'] is! String || draft['updatedAt'] is! int) {
+          throw const FormatException('Invalid room draft.');
+        }
+      }
+      drafts.sort((a, b) => (b['updatedAt'] as int).compareTo(a['updatedAt'] as int));
+      if (!mounted || _migrationInvalidated) return;
+      _secureRoomDrafts = drafts;
+      _applySecureDraft(drafts.isEmpty ? null : drafts.first);
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _secureDraftReady = false;
+          _secureDraftError = 'Could not load your private draft: $error';
+        });
+      }
+    }
+  }
+
+  Future<bool> _saveSecureDraft() async {
+    final library = _secureDrafts;
+    if (library == null || _migrationInvalidated || _editingPostId != null) {
+      return true;
+    }
+    _secureDraftTimer?.cancel();
+    final text = _pendingPlain;
+    final id = _secureDraftId!;
+    final draft = <String, dynamic>{
+      'id': id,
+      'roomId': widget.sessionId,
+      'text': text,
+      'runs': _pendingRuns == null ? null : encodeEditorRuns(_pendingRuns!),
+      'chapter': _selectedChapter,
+      'quoteId': _quotingPostId,
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (mounted) setState(() => _secureDraftSavesInFlight++);
+    final result = Completer<bool>();
+    _secureDraftTail = _secureDraftTail.then((_) async {
+    try {
+      if (text.trim().isEmpty) {
+        if (_secureDraftExists) await library.delete(id);
+      } else {
+        await library.save(draft);
+      }
+      if (!mounted || _migrationInvalidated) {
+        result.complete(false);
+        return;
+      }
+      setState(() {
+        _secureDraftExists = text.trim().isNotEmpty;
+        _secureRoomDrafts.removeWhere((item) => item['id'] == id);
+        if (_secureDraftExists) _secureRoomDrafts.add(draft);
+        _draftSaved = _secureDraftExists;
+        _secureDraftReady = true;
+        _secureDraftError = null;
+      });
+      result.complete(true);
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _draftSaved = false;
+          _secureDraftReady = false;
+          _secureDraftError = 'Draft sync failed: $error';
+        });
+      }
+      result.complete(false);
+    } finally {
+      if (mounted) setState(() => _secureDraftSavesInFlight--);
+    }
+    });
+    return result.future;
+  }
+
+  void _scheduleSecureDraft() {
+    if (_secureDrafts == null || !_secureDraftReady || _editingPostId != null) return;
+    _secureDraftTimer?.cancel();
+    _draftSaved = false;
+    _secureDraftTimer = Timer(_draftDebounce, () => _saveSecureDraft());
+  }
+
+  Future<void> _recoverSecureDraft() async {
+    try {
+      await _secureDrafts!.keepConflictAsCopy();
+      await _loadSecureDraft();
+    } catch (error) {
+      if (mounted) setState(() => _secureDraftError = 'Draft recovery failed: $error');
+    }
+  }
+
+  Future<void> _chooseSecureDraft() async {
+    if (_editingPostId != null || !await _saveSecureDraft() || !mounted) return;
+    final selected = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Choose a private draft'),
+        children: _secureRoomDrafts.map((draft) {
+          final text = (draft['text'] as String).trim();
+          return SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, draft),
+            child: Text(text.length > 100 ? '${text.substring(0, 100)}...' : text),
+          );
+        }).toList(),
+      ),
+    );
+    if (selected != null && mounted) _applySecureDraft(selected);
+  }
+
   void _scrollOocToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       for (final c in [_oocScrollCtrl, _oocScrollCtrlDesktop]) {
@@ -1716,6 +2162,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
 
   void _onEditorChanged() {
     final text = _editorCtrl.text;
+    if (widget.migration != null) {
+      if (mounted) setState(() {});
+      return;
+    }
     _lastTyped = DateTime.now();
     final captured = _lastTyped;
     Future.delayed(_draftDebounce, () {
@@ -1784,7 +2234,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     sounds.playMoodSound(mood.name, mode: appSettings.moodSoundMode);
 
     if (widget.sessionId.isNotEmpty && reason != 'silent') {
-      _log.addEvent(
+      _recordRoomLogEvent(
         title: 'Mood - ${MoodEngine.moodLabel(mood)}',
         body: reason ?? 'Mood changed to ${MoodEngine.moodLabel(mood)}',
       );
@@ -1795,6 +2245,21 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     if (!mounted) return;
     setState(() => _moodLockedByUser = true);
     _setMood(mood);
+  }
+
+  Future<void> _recordRoomLogEvent({
+    required String title,
+    required String body,
+    String? source,
+    Map<String, dynamic>? meta,
+  }) async {
+    try {
+      await _log.addEvent(title: title, body: body, source: source, meta: meta);
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() => _migrationError = 'Room log sync failed: $error');
+      }
+    }
   }
 
   void _unlockMood() {
@@ -1824,6 +2289,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   bool _sending = false;
 
   Future<void> _submitFromBox() async {
+    if (widget.migration != null) {
+      await _submitMigrationPost();
+      return;
+    }
     final runs = _pendingRuns;
     final plain = _pendingPlain.trim();
     if (plain.isEmpty) return;
@@ -1855,9 +2324,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
             sessionId: widget.sessionId,
             postId: postId,
             newContent: text,
-            contentRuns: runs == null
-                ? null
-                : encodeEditorRuns(runs),
+            contentRuns: runs == null ? null : encodeEditorRuns(runs),
             textColor:
                 _editingTextColor ??
                 _activeCharacter?.accentColor ??
@@ -1943,9 +2410,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
           sessionId: widget.sessionId,
           chapter: _selectedChapter,
           content: text,
-          contentRuns: runs == null
-              ? null
-              : encodeEditorRuns(runs),
+          contentRuns: runs == null ? null : encodeEditorRuns(runs),
           quotedContent: quotedPost?.content.substring(
             0,
             min(100, quotedPost.content.length),
@@ -2051,6 +2516,13 @@ class _RPRoomScreenState extends State<RPRoomScreen>
 
   void _quotePost(String id) {
     if (!mounted) return;
+    if (widget.migration != null &&
+        (_sending ||
+            _migrationInvalidated ||
+            _migrationNeedsRefresh ||
+            _editingPostId != null)) {
+      return;
+    }
     setState(() {
       _quotingPostId = id;
       _editorExpanded = true;
@@ -2059,6 +2531,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   }
 
   void _editPost(RPPost post) {
+    if (widget.migration != null) {
+      _beginMigrationEdit(post);
+      return;
+    }
     if (!mounted) return;
     String? speakerName = post.characterName;
     for (final run in post.runs.reversed) {
@@ -2244,7 +2720,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     }
   }
 
-  void _openLog() {
+  Future<void> _openLog() async {
     if (!mounted) return;
     if (widget.sessionId.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2258,20 +2734,36 @@ class _RPRoomScreenState extends State<RPRoomScreen>
       );
       return;
     }
-    SessionLogSheet.show(context, widget.sessionId);
+    try {
+      await SessionLogSheet.show(context, widget.sessionId, secureLog: _secureLog);
+    } catch (error) {
+      if (mounted) setState(() => _migrationError = 'Could not open room log: $error');
+    }
   }
 
-  void _addToLogFromText(String selectedText) {
+  Future<void> _addToLogFromText(String selectedText) async {
     if (!mounted) return;
+    if (widget.migration != null && _secureLog == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Log is unavailable in the local test.')),
+      );
+      return;
+    }
     if (widget.sessionId.isEmpty) return;
-    SessionLogSheet.promptFromSelection(
-      context: context,
-      sessionId: widget.sessionId,
-      selectedText: selectedText,
-    );
+    try {
+      await SessionLogSheet.promptFromSelection(
+        context: context,
+        sessionId: widget.sessionId,
+        selectedText: selectedText,
+        secureLog: _secureLog,
+      );
+    } catch (error) {
+      if (mounted) setState(() => _migrationError = 'Could not open room log: $error');
+    }
   }
 
   void _onSelectionChanged(String text) {
+    if (widget.migration != null && _secureLog == null) return;
     final t = text.trim();
     if (t == _selectedText) return;
     if (!mounted) return;
@@ -2373,8 +2865,585 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     );
   }
 
+  void _installMigrationSnapshot(MigrationRoomSnapshot snapshot) {
+    if (_quotingPostId != null &&
+        !snapshot.posts.any((post) => post.id == _quotingPostId)) {
+      _quotingPostId = null;
+      _migrationError = 'The quoted post was removed.';
+    }
+    _posts
+      ..clear()
+      ..addAll(snapshot.posts);
+    _chapters = List.of(snapshot.chapters);
+    _postChapter = Map.of(snapshot.postChapters);
+    _migrationPostVersions = Map.of(snapshot.postVersions);
+    if (!_chapters.contains(_selectedChapter)) {
+      _selectedChapter = _chapters.last;
+    }
+    _chaptersLoaded = true;
+    _loadingPosts = false;
+  }
+
+  void _invalidateMigration(String message) {
+    if (!mounted) return;
+    setState(() {
+      _migrationInvalidated = true;
+      _migrationError = message;
+      _sessionTitle = '';
+      _posts.clear();
+      _editorCtrl.clear();
+      _pendingPlain = '';
+      _pendingRuns = null;
+      _quotingPostId = null;
+      _editingPostId = null;
+      _migrationDraft = null;
+      _migrationEditVersion = null;
+      _migrationPostVersions.clear();
+    });
+  }
+
+  Future<void> _refreshMigrationRoom({bool reloadOlder = false}) async {
+    if (_sending || _migrationInvalidated) return;
+    final checkDraft = _migrationCheckSentDraft;
+    final checkEdit = _migrationCheckEdit;
+    final checkDelete = _migrationCheckDelete;
+    setState(() {
+      _sending = true;
+      _migrationError = null;
+    });
+    try {
+      final snapshot = reloadOlder
+          ? await widget.migration!.refreshOlder!()
+          : await widget.migration!.refresh();
+      if (!mounted || _migrationInvalidated) return;
+      setState(() {
+        final quoteMissing =
+            _quotingPostId != null &&
+            !snapshot.posts.any((post) => post.id == _quotingPostId);
+        _installMigrationSnapshot(snapshot);
+        _migrationNeedsRefresh = false;
+        _migrationCheckSentDraft = false;
+        _migrationCheckEdit = false;
+        _migrationCheckDelete = false;
+        if (quoteMissing) _quotingPostId = null;
+        final currentVersion = _migrationPostVersions[_editingPostId];
+        final editVersion = _migrationEditVersion;
+        if (_editingPostId != null &&
+            (currentVersion == null ||
+                editVersion == null ||
+                currentVersion.revision != editVersion.revision ||
+                currentVersion.createdAt != editVersion.createdAt ||
+                currentVersion.contentIv != editVersion.contentIv)) {
+          _migrationEditConflict = true;
+        }
+        if (_migrationEditConflict) {
+          _migrationError =
+              'This post changed or was deleted elsewhere. Your edit was not saved. Copy it before cancelling and starting again.';
+        } else if (checkEdit) {
+          _migrationError =
+              'Story refreshed. Check whether your edit was saved before retrying.';
+        } else if (checkDelete) {
+          _migrationError =
+              'Story refreshed. Check whether the post was deleted before retrying.';
+        } else if (checkDraft) {
+          _migrationError =
+              'Story refreshed. Check whether your draft was sent before retrying.'
+              '${quoteMissing ? ' The quoted post was removed.' : ''}';
+        } else if (quoteMissing) {
+          _migrationError = 'The quoted post was removed.';
+        }
+      });
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _migrationNeedsRefresh = true;
+          _migrationError = 'Refresh failed: $error';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _submitMigrationPost() async {
+    final text = _pendingPlain.trim();
+    if (text.isEmpty ||
+        _sending ||
+        _migrationInvalidated ||
+        _migrationNeedsRefresh ||
+        _migrationEditConflict) {
+      return;
+    }
+    if (_editingPostId != null) {
+      await _saveMigrationEdit(text);
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() => _sending = true);
+    if (_secureDrafts != null && !await _saveSecureDraft()) {
+      if (mounted) setState(() => _sending = false);
+      return;
+    }
+    if (!mounted || _migrationInvalidated) {
+      if (mounted) setState(() => _sending = false);
+      return;
+    }
+    RPPost? quote;
+    for (final post in _posts) {
+      if (post.id == _quotingPostId) quote = post;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _migrationError = null;
+    });
+    var sent = false;
+    _migrationCheckSentDraft = true;
+    try {
+      await widget.migration!.send(text, _pendingRuns, _selectedChapter, quote);
+      sent = true;
+      _migrationCheckSentDraft = false;
+      if (!mounted || _migrationInvalidated) return;
+      setState(() {
+        _editorCtrl.clear();
+        _pendingPlain = '';
+        _pendingRuns = null;
+        _boxKey = UniqueKey();
+        _quotingPostId = null;
+        _editorExpanded = false;
+      });
+      if (_secureDrafts != null) await _saveSecureDraft();
+      final snapshot = await widget.migration!.refresh();
+      if (!mounted || _migrationInvalidated) return;
+      setState(() => _installMigrationSnapshot(snapshot));
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _migrationNeedsRefresh = true;
+          _migrationError = sent
+              ? 'Post sent, but refresh failed: $error. Refresh before posting again.'
+              : 'Post could not be confirmed: $error. Refresh and check before retrying.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _beginMigrationEdit(RPPost post) async {
+    if (_sending ||
+        _migrationInvalidated ||
+        _migrationNeedsRefresh ||
+        _editingPostId != null ||
+        !post.isUser) {
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() => _sending = true);
+    final saved = _secureDrafts == null || await _saveSecureDraft();
+    if (!mounted) return;
+    setState(() => _sending = false);
+    if (!saved || _migrationInvalidated) return;
+    try {
+      final version = _migrationPostVersions[post.id];
+      if (version == null) {
+        throw const FormatException('Post version is unavailable.');
+      }
+      final runs = widget.migration!.runsForEdit(post);
+      FocusScope.of(context).unfocus();
+      setState(() {
+        _migrationDraft = (
+          text: _pendingPlain,
+          runs: _pendingRuns == null ? null : List.of(_pendingRuns!),
+          quoteId: _quotingPostId,
+          expanded: _editorExpanded,
+        );
+        _migrationEditVersion = version;
+        _migrationEditConflict = false;
+        _migrationError = null;
+        _editingPostId = post.id;
+        _editingTextColor = post.textColor;
+        _editingSpeakerName = post.characterName;
+        _quotingPostId = null;
+        _editorCtrl.text = post.content;
+        _pendingPlain = post.content;
+        _pendingRuns = runs;
+        _editorExpanded = true;
+        _boxKey = UniqueKey();
+      });
+    } on FormatException catch (error) {
+      setState(
+        () => _migrationError = 'Cannot edit this post: ${error.message}',
+      );
+    }
+  }
+
+  void _restoreMigrationDraft() {
+    final draft = _migrationDraft;
+    final quoteId = draft?.quoteId;
+    final quoteMissing =
+        quoteId != null && !_posts.any((post) => post.id == quoteId);
+    _editingPostId = null;
+    _editingSpeakerName = null;
+    _editingTextColor = null;
+    _migrationEditVersion = null;
+    _migrationEditConflict = false;
+    if (!_migrationNeedsRefresh) _migrationCheckEdit = false;
+    _editorCtrl.text = draft?.text ?? '';
+    _pendingPlain = draft?.text ?? '';
+    _pendingRuns = draft?.runs;
+    _quotingPostId = quoteMissing ? null : quoteId;
+    _editorExpanded = draft?.expanded ?? false;
+    _migrationDraft = null;
+    _boxKey = UniqueKey();
+    if (quoteMissing) _migrationError = 'The quoted post was removed.';
+  }
+
+  Future<void> _saveMigrationEdit(String text) async {
+    final post = _posts.where((post) => post.id == _editingPostId).firstOrNull;
+    final version = _migrationEditVersion;
+    final runs = _pendingRuns;
+    if (post == null || version == null || runs == null) {
+      setState(
+        () => _migrationError =
+            'Cannot save: post formatting or version is unavailable.',
+      );
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _sending = true;
+      _migrationError = null;
+      _migrationCheckEdit = true;
+    });
+    var saved = false;
+    try {
+      await widget.migration!.edit(post, version, text, runs);
+      saved = true;
+      if (!mounted || _migrationInvalidated) return;
+      setState(() => _restoreMigrationDraft());
+      final snapshot = await widget.migration!.refresh();
+      if (!mounted || _migrationInvalidated) return;
+      setState(() => _installMigrationSnapshot(snapshot));
+    } on StagedPostConflictException {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _migrationCheckEdit = false;
+          _migrationEditConflict = true;
+          _migrationNeedsRefresh = true;
+          _migrationError =
+              'This post changed or was deleted elsewhere. Your edit was not saved. Refresh, then copy it before cancelling and starting again.';
+        });
+      }
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _migrationNeedsRefresh = true;
+          _migrationError = saved
+              ? 'Post edited, but refresh failed: $error. Refresh before making changes.'
+              : 'Edit could not be confirmed: $error. Refresh and check before retrying.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _cancelMigrationEdit() async {
+    if (_sending || _migrationConfirming || _editingPostId == null) return;
+    _migrationConfirming = true;
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Discard edit?'),
+        content: const Text('Your unsaved edit will be lost.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep editing'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    _migrationConfirming = false;
+    if (discard == true && mounted && !_migrationInvalidated) {
+      setState(() {
+        if (!_migrationNeedsRefresh) _migrationError = null;
+        _restoreMigrationDraft();
+      });
+    }
+  }
+
+  Future<void> _deleteMigrationPost(RPPost post) async {
+    if (_sending ||
+        _migrationInvalidated ||
+        _migrationNeedsRefresh ||
+        _editingPostId != null ||
+        _migrationConfirming ||
+        !post.isUser) {
+      return;
+    }
+    final version = _migrationPostVersions[post.id];
+    if (version == null) {
+      setState(
+        () => _migrationError = 'Cannot delete: post version is unavailable.',
+      );
+      return;
+    }
+    _migrationConfirming = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete post?'),
+        content: const Text(
+          'This permanently deletes the post for both participants.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    _migrationConfirming = false;
+    if (confirmed != true ||
+        !mounted ||
+        _migrationInvalidated ||
+        _migrationNeedsRefresh ||
+        _sending) {
+      return;
+    }
+    setState(() {
+      _sending = true;
+      _migrationError = null;
+      _migrationCheckDelete = true;
+    });
+    var deleted = false;
+    try {
+      await widget.migration!.delete(post, version);
+      deleted = true;
+      _migrationCheckDelete = false;
+      final snapshot = await widget.migration!.refresh();
+      if (!mounted || _migrationInvalidated) return;
+      setState(() {
+        _installMigrationSnapshot(snapshot);
+        if (_quotingPostId == post.id) {
+          _quotingPostId = null;
+          _migrationError = 'The quoted post was deleted.';
+        }
+      });
+    } on StagedPostConflictException {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _migrationCheckDelete = false;
+          _migrationNeedsRefresh = true;
+          _migrationError =
+              'This post changed or was deleted elsewhere. Refresh before deleting.';
+        });
+      }
+    } catch (error) {
+      if (mounted && !_migrationInvalidated) {
+        setState(() {
+          _migrationNeedsRefresh = true;
+          _migrationError = deleted
+              ? 'Post deleted, but refresh failed: $error. Refresh before making changes.'
+              : 'Deletion could not be confirmed: $error. Refresh and check before retrying.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _confirmMigrationExit() async {
+    if (_sending || _migrationConfirming) return;
+    if (_secureDrafts != null && _editingPostId == null) {
+      _migrationConfirming = true;
+      final saved = !_secureDraftEverLoaded || _migrationInvalidated
+          ? true
+          : await _saveSecureDraft();
+      _migrationConfirming = false;
+      if (saved && mounted) {
+        setState(() => _migrationDiscardConfirmed = true);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) Navigator.of(context).pop();
+        });
+      }
+      return;
+    }
+    _migrationConfirming = true;
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Discard unsaved work?'),
+        content: Text(_secureDrafts != null
+            ? 'Your unsaved post edit will be lost. Your private draft remains saved.'
+            : 'Your draft and unsaved edit will be lost. This local test does not save drafts.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep editing'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Discard'),
+          ),
+        ],
+      ),
+    );
+    _migrationConfirming = false;
+    if (discard == true && mounted) {
+      setState(() => _migrationDiscardConfirmed = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.of(context).pop();
+      });
+    }
+  }
+
+  Widget _buildMigrationRoom() {
+    return PopScope(
+      canPop:
+          !_sending &&
+          (_migrationDiscardConfirmed ||
+              (_secureDrafts == null &&
+                  _editingPostId == null && _pendingPlain.trim().isEmpty)),
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop &&
+            (_secureDrafts != null ||
+                _editingPostId != null || _pendingPlain.trim().isNotEmpty)) {
+          _confirmMigrationExit();
+        }
+      },
+      child: MediaQuery.sizeOf(context).width >= 900
+          ? _buildDesktopLayout()
+          : _buildMobileLayout(),
+    );
+  }
+
+  Widget _buildMigrationStatus() {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: Text(
+            widget.migration!.production
+                ? 'Room tools and log are shared with your partner; refresh them to see changes.'
+                : 'LOCAL EMULATOR TEST: chapter creation, saved drafts, characters, log, tools and media are unavailable here.',
+            style: const TextStyle(color: cMist, fontSize: 12),
+          ),
+        ),
+        if (widget.migration!.refreshOlder != null)
+          TextButton(
+            onPressed: _sending || _migrationInvalidated
+                ? null
+                : () => _refreshMigrationRoom(reloadOlder: true),
+            child: const Text('Reload full RP history'),
+          ),
+        if (_migrationError != null)
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(
+              _migrationError!,
+              style: const TextStyle(color: cEmber),
+            ),
+          ),
+        if (_secureLog?.hasConflict == true)
+            TextButton(
+              onPressed: () async {
+                try {
+                  await _secureLog!.keepConflictAsCopy();
+                  if (mounted) setState(() => _migrationError = null);
+                } catch (error) {
+                  if (mounted) setState(() => _migrationError = 'Log recovery failed: $error');
+                }
+              },
+              child: const Text('Keep both log versions'),
+            ),
+        if (_secureToolsError != null)
+          Column(children: [
+            Text(_secureToolsError!, style: const TextStyle(color: cEmber)),
+            for (final entry in _secureTools.entries.where((entry) => entry.value.hasConflict))
+             TextButton(
+               onPressed: () async {
+                 if (entry.key == 'stats') {
+                   final discard = await showDialog<bool>(
+                     context: context,
+                     builder: (context) => AlertDialog(
+                       title: const Text('Discard your unsynced stats?'),
+                       content: const Text('The latest saved stats will be kept instead.'),
+                       actions: [
+                         TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+                         TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Discard')),
+                       ],
+                     ),
+                   );
+                   if (discard != true) return;
+                 }
+                 try {
+                   if (entry.key == 'stats') {
+                     await entry.value.discardConflict();
+                   } else {
+                     await entry.value.keepConflictAsCopy();
+                   }
+                   await _loadSecureTools();
+                 } catch (error) {
+                   if (mounted) setState(() => _secureToolsError = 'Room tool recovery failed: $error');
+                 }
+               },
+               child: Text(entry.key == 'stats' ? 'Use saved stats' : 'Keep both ${entry.key} versions'),
+             ),
+            if (!_secureTools.values.any((library) => library.hasConflict))
+             TextButton(onPressed: _loadSecureTools, child: const Text('Retry room tools')),
+          ]),
+        if (_secureDraftError != null)
+            Column(children: [
+              Text(_secureDraftError!, style: const TextStyle(color: cEmber)),
+              TextButton(
+                onPressed: () {
+                  if (_secureDrafts!.hasConflict) {
+                    _recoverSecureDraft();
+                  } else if (_secureDraftEverLoaded) {
+                    _saveSecureDraft();
+                  } else {
+                    _loadSecureDraft();
+                  }
+                },
+                child: Text(_secureDrafts!.hasConflict ? 'Keep both drafts' : 'Retry draft sync'),
+              ),
+            ]),
+        if (_secureDraftReady && _secureRoomDrafts.length > 1)
+            TextButton(onPressed: _chooseSecureDraft, child: const Text('Choose a draft')),
+        if (_sending) const LinearProgressIndicator(),
+      ],
+    );
+  }
+
+  Widget _buildRoomEditor({required bool desktop}) {
+    if (widget.migration != null && _migrationInvalidated) {
+      return const SizedBox.shrink();
+    }
+    final editor = desktop || _editorExpanded
+        ? _buildFullEditor()
+        : _buildCollapsedEditor();
+    return widget.migration == null
+        ? editor
+        : AbsorbPointer(
+            absorbing: _sending || !_secureDraftReady || _secureDraftSavesInFlight > 0,
+            child: editor,
+          );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.migration != null) return _buildMigrationRoom();
     final isDesktop = MediaQuery.sizeOf(context).width >= 900;
     if (isDesktop) {
       return _buildDesktopLayout();
@@ -2442,11 +3511,13 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                 child: Column(
                   children: [
                     _buildTopBar(),
+                    if (widget.migration != null) _buildMigrationStatus(),
                     Expanded(
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (appSettings.rpShowLogSidebar &&
+                          if (widget.migration == null &&
+                              appSettings.rpShowLogSidebar &&
                               !_desktopLogCollapsed)
                             SizedBox(
                               width: 300,
@@ -2478,7 +3549,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                                       children: [
                                         _buildChapterStrip(),
                                         Expanded(child: _buildPostList()),
-                                        _buildFullEditor(),
+                                        _buildRoomEditor(desktop: true),
                                       ],
                                     ),
                                   ),
@@ -2486,7 +3557,8 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                               },
                             ),
                           ),
-                          if (appSettings.rpShowToolsSidebar &&
+                          if (widget.migration == null &&
+                              appSettings.rpShowToolsSidebar &&
                               !_desktopToolsCollapsed)
                             SizedBox(
                               width: 320,
@@ -2515,7 +3587,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                                               content: msg,
                                               isSystem: true,
                                             );
-                                            _log.addEvent(
+                                            _recordRoomLogEvent(
                                               title: 'Dice roll',
                                               body: msg,
                                               source: 'dice',
@@ -2776,16 +3848,16 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                 child: Column(
                   children: [
                     _buildTopBar(),
+                    if (widget.migration != null) _buildMigrationStatus(),
                     _buildChapterStrip(),
                     Expanded(child: _buildPostList()),
-                    if (_editorExpanded)
-                      _buildFullEditor()
-                    else
-                      _buildCollapsedEditor(),
+                    _buildRoomEditor(desktop: false),
                   ],
                 ),
               ),
-              if (!_oocOpen && appSettings.rpShowOoc)
+              if (widget.migration == null &&
+                  !_oocOpen &&
+                  appSettings.rpShowOoc)
                 Positioned(
                   right: 16,
                   bottom: _editorExpanded ? 320 : 90,
@@ -2847,6 +3919,67 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   }
 
   Widget _buildTopBar() {
+    if (widget.migration != null) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: cInk.withValues(alpha: 0.65),
+          border: Border(bottom: BorderSide(color: appSettings.rpHeaderAccent)),
+        ),
+        child: Row(
+          children: [
+            LoreTap(
+              onTap: () => Navigator.of(context).pop(),
+              child: const Icon(Icons.arrow_back_ios, color: cSmoke, size: 16),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                _sessionTitle.isEmpty ? 'Local room' : _sessionTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w300,
+                  fontStyle: FontStyle.italic,
+                  color: cParchment,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Shared log',
+              onPressed: _sending || _migrationInvalidated || _secureLog == null
+                  ? null
+                  : _openLog,
+              icon: const Icon(Icons.menu_book_outlined, color: cSmoke),
+            ),
+            IconButton(
+              tooltip: 'Shared tools',
+              onPressed: _sending || _migrationInvalidated || !_secureToolsReady
+                  ? null
+                  : _openToolsPanel,
+              icon: const Icon(Icons.construction_outlined, color: cSmoke),
+            ),
+            IconButton(
+              key: const ValueKey('migration-room-refresh'),
+              tooltip: 'Refresh story',
+              onPressed: _sending || _migrationInvalidated
+                  ? null
+                  : _refreshMigrationRoom,
+              icon: const Icon(Icons.refresh, color: cSmoke),
+            ),
+            IconButton(
+              key: const ValueKey('migration-room-ooc'),
+              tooltip: 'OOC chat',
+              onPressed: _sending || _migrationInvalidated
+                  ? null
+                  : widget.migration!.openOoc,
+              icon: const Icon(Icons.chat_bubble_outline, color: cSmoke),
+            ),
+          ],
+        ),
+      );
+    }
     if (!appSettings.rpHeaderShow) {
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -3084,7 +4217,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   }
 
   Widget _buildChapterStrip() {
-    if (!_chaptersLoaded) return const SizedBox.shrink();
+    if (!_chaptersLoaded ||
+        (widget.migration != null && _migrationInvalidated)) {
+      return const SizedBox.shrink();
+    }
     return Container(
       height: 36,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -3114,32 +4250,42 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                     selected: sel,
                     selectedColor: cGold,
                     backgroundColor: cAsh,
-                    onSelected: (_) => _selectChapter(name),
+                    onSelected: widget.migration != null && _sending
+                        ? null
+                        : (_) => _selectChapter(name),
                   ),
                 );
               },
             ),
           ),
-          const SizedBox(width: 6),
-          InkWell(
-            onTap: _addChapter,
-            borderRadius: BorderRadius.circular(16),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: cGold,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: const Text(
-                '+ Chapter',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Colors.black,
-                  fontWeight: FontWeight.bold,
+          if (widget.migration == null || widget.migration!.addChapter != null)
+            const SizedBox(width: 6),
+          if (widget.migration == null || widget.migration!.addChapter != null)
+            InkWell(
+              onTap: widget.migration != null &&
+                      (_sending || _migrationNeedsRefresh)
+                  ? null
+                  : _addChapter,
+              borderRadius: BorderRadius.circular(16),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: cGold,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Text(
+                  '+ Chapter',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.black,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -3149,7 +4295,9 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   List<dynamic> get _visiblePosts {
     if (!_chaptersLoaded) return _posts;
     return _posts.where((p) {
-      final ch = _postChapter[p.id] ?? 'Chapter 1';
+      final ch =
+          _postChapter[p.id] ??
+          (widget.migration != null ? _chapters.first : 'Chapter 1');
       return ch == _selectedChapter;
     }).toList();
   }
@@ -3191,6 +4339,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   }
 
   Future<void> _addChapter() async {
+    if (widget.migration != null &&
+        (_sending || _migrationInvalidated || _migrationNeedsRefresh)) {
+      return;
+    }
     final ctrl = TextEditingController(text: 'Chapter ${_chapters.length + 1}');
     final name = await showDialog<String>(
       context: context,
@@ -3210,6 +4362,44 @@ class _RPRoomScreenState extends State<RPRoomScreen>
       ),
     );
     if (name == null || name.isEmpty) return;
+    if (!mounted || _migrationInvalidated) return;
+    final addChapter = widget.migration?.addChapter;
+    if (addChapter != null) {
+      final existing = _chapters.where(
+        (chapter) => chapter.toLowerCase() == name.toLowerCase(),
+      );
+      if (existing.isNotEmpty) {
+        _selectChapter(existing.first);
+        return;
+      }
+      setState(() {
+        _sending = true;
+        _migrationError = null;
+      });
+      try {
+        final result = await addChapter(name);
+        final snapshot = await widget.migration!.refresh();
+        if (!mounted || _migrationInvalidated) return;
+        setState(() {
+          _installMigrationSnapshot(snapshot);
+          _selectedChapter = result.name;
+          _paintNudgedFor = '';
+        });
+      } on ArgumentError catch (error) {
+        if (mounted) setState(() => _migrationError = error.message.toString());
+      } catch (error) {
+        if (mounted && !_migrationInvalidated) {
+          setState(() {
+            _migrationNeedsRefresh = true;
+            _migrationError =
+                'Chapter could not be confirmed: $error. Refresh and check before retrying.';
+          });
+        }
+      } finally {
+        if (mounted) setState(() => _sending = false);
+      }
+      return;
+    }
     if (_chapters.contains(name)) return;
     setState(() {
       _chapters.add(name);
@@ -3234,6 +4424,11 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   }
 
   Widget _buildPostList() {
+    if (widget.migration != null && _migrationInvalidated) {
+      return const Center(
+        child: Text('Room locked.', style: TextStyle(color: cMist)),
+      );
+    }
     debugPrint(
       '[RP-LIST] build posts=${_posts.length} visible=${_visiblePosts.length} chapter=$_selectedChapter loading=$_loadingPosts',
     );
@@ -3292,6 +4487,9 @@ class _RPRoomScreenState extends State<RPRoomScreen>
         ),
         itemCount: _visiblePosts.length,
         itemBuilder: (_, i) => _PostCard(
+          key: widget.migration == null
+              ? null
+              : ValueKey('migration-post-${_visiblePosts[i].id}'),
           post: _visiblePosts[i],
           isExpanded: _expandedPostId == _visiblePosts[i].id,
           onTap: () => setState(
@@ -3388,7 +4586,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                               children: [
                                 Text(
                                   _postSpeakers(post).join('  ·  '),
-                                                                    style: const TextStyle(
+                                  style: const TextStyle(
                                     fontFamily: 'monospace',
                                     fontSize: 9,
                                     letterSpacing: 2,
@@ -3533,7 +4731,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                     children: [
                       Text(
                         _postSpeakers(post).join('  ·  ').toUpperCase(),
-                                                style: const TextStyle(
+                        style: const TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 10,
                           letterSpacing: 4,
@@ -3630,7 +4828,128 @@ class _RPRoomScreenState extends State<RPRoomScreen>
     );
   }
 
+  Future<void> _openSecureToolsPanel() async {
+    await _loadSecureTools();
+    if (!mounted || !_secureToolsReady || _secureToolsError != null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (context) => StreamBuilder<User?>(
+        stream: widget.migration!.auth.authStateChanges(),
+        initialData: widget.migration!.auth.currentUser,
+        builder: (context, authSnapshot) {
+          if (authSnapshot.hasError ||
+              authSnapshot.data?.uid != widget.migration!.accountUid ||
+              authSnapshot.data?.isAnonymous != false ||
+              _migrationInvalidated) {
+            return const Material(
+              child: SafeArea(
+                child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text('Room tools are locked. Sign in again.'),
+                ),
+              ),
+            );
+          }
+          return StatefulBuilder(
+            builder: (context, update) => RPToolsPanel(
+          notes: _notes,
+          myStats: _myStats,
+          partnerStats: _partnerStatsN.value,
+          partnerName: widget.partnerName,
+          importedWorlds: _importedWorlds,
+          importedCharacters: _importedCharacters,
+          availableWorlds: _sandboxWorlds,
+          availableCharacters: _sandboxCharacters,
+          onNoteChanged: (before, after) async {
+            final id = (after ?? before)!.id;
+            final data = after == null ? null : <String, dynamic>{
+              'id': id,
+              'content': after.content,
+              'contentDelta': after.contentDelta,
+              'tag': after.tag,
+              'isPinned': after.isPinned,
+            };
+            await _saveSecureTool('notes', id, data);
+            if (context.mounted) update(() {});
+          },
+          onDiceRolled: (message) async {
+            try {
+              await widget.migration!.sendOoc!(message);
+            } catch (error) {
+              if (mounted) {
+                ScaffoldMessenger.of(this.context).showSnackBar(
+                  SnackBar(content: Text('Could not send dice roll: $error')),
+                );
+              }
+              return;
+            }
+            try {
+              await _secureLog!.addEvent(title: 'Dice roll', body: message, source: 'dice');
+            } catch (error) {
+              if (mounted) setState(() => _migrationError = 'Dice roll sent, but log sync failed: $error');
+            }
+          },
+          onMyStatsChanged: (block) {
+            _saveMyStats(block);
+            update(() {});
+          },
+          onImportWorld: (world) async {
+            try {
+              final data = world.toJson();
+              data['mapUrl'] = await _shareRoomImage(world.mapUrl);
+              final shared = WorldEntry.fromJson(data);
+              if (!mounted || !context.mounted) return;
+              setState(() {
+                _importedWorlds.removeWhere((item) => item.id == shared.id);
+                _importedWorlds.add(shared);
+              });
+              update(() {});
+              await _saveSecureTool('worlds', shared.id, shared.toJson());
+            } catch (error) {
+              if (mounted) setState(() => _secureToolsError = 'Could not import world: $error');
+            }
+          },
+          onImportCharacter: (character) async {
+            try {
+              final data = character.toJson();
+              data['avatarUrl'] = await _shareRoomImage(character.avatarUrl);
+              if (data['ownerCode'] == '') data['ownerCode'] = _auth.secureAccount!.code;
+              final shared = CharacterEntry.fromJson(data);
+              if (!mounted || !context.mounted) return;
+              setState(() {
+                _importedCharacters.removeWhere((item) => item.id == shared.id);
+                _importedCharacters.add(shared);
+              });
+              update(() {});
+              await _saveSecureTool('characters', shared.id, shared.toJson());
+            } catch (error) {
+              if (mounted) setState(() => _secureToolsError = 'Could not import character: $error');
+            }
+          },
+          onRemoveWorld: (world) {
+            setState(() => _importedWorlds.removeWhere((item) => item.id == world.id));
+            update(() {});
+            _saveSecureTool('worlds', world.id, null);
+          },
+          onRemoveCharacter: (character) {
+            setState(() => _importedCharacters.removeWhere((item) => item.id == character.id));
+            update(() {});
+            _saveSecureTool('characters', character.id, null);
+          },
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   void _openToolsPanel() {
+    if (_secureTools.isNotEmpty) {
+      _openSecureToolsPanel();
+      return;
+    }
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
@@ -3668,6 +4987,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                   ),
                 );
               }
+
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   backgroundColor: cInk,
@@ -3753,6 +5073,13 @@ class _RPRoomScreenState extends State<RPRoomScreen>
 
   void _showPostActions(RPPost post) {
     if (!mounted) return;
+    if (widget.migration != null &&
+        (_sending ||
+            _migrationInvalidated ||
+            _migrationNeedsRefresh ||
+            _editingPostId != null)) {
+      return;
+    }
     showModalBottomSheet(
       context: context,
       backgroundColor: cInk,
@@ -3774,10 +5101,11 @@ class _RPRoomScreenState extends State<RPRoomScreen>
               Navigator.pop(context);
               _quotePost(post.id);
             }),
-            _actionTile(Icons.menu_book_outlined, 'Add to log', () {
-              Navigator.pop(context);
-              _addToLogFromText(post.content);
-            }),
+            if (widget.migration == null || _secureLog != null)
+              _actionTile(Icons.menu_book_outlined, 'Add to log', () {
+                Navigator.pop(context);
+                _addToLogFromText(post.content);
+              }),
             if (post.isUser) ...[
               _actionTile(Icons.edit_outlined, 'Edit post', () {
                 Navigator.pop(context);
@@ -3785,6 +5113,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
               }),
               _actionTile(Icons.delete_outline, 'Delete post', () async {
                 Navigator.pop(context);
+                if (widget.migration != null) {
+                  await _deleteMigrationPost(post);
+                  return;
+                }
                 final confirmed = await showDialog<bool>(
                   context: context,
                   builder: (ctx) => Dialog(
@@ -3876,6 +5208,10 @@ class _RPRoomScreenState extends State<RPRoomScreen>
               }, color: cEmber),
             ],
             _actionTile(Icons.copy, 'Copy text', () {
+              if (widget.migration != null && _migrationInvalidated) {
+                Navigator.pop(context);
+                return;
+              }
               Clipboard.setData(ClipboardData(text: post.content));
               Navigator.pop(context);
               ScaffoldMessenger.of(context).showSnackBar(
@@ -4038,6 +5374,9 @@ class _RPRoomScreenState extends State<RPRoomScreen>
         children: [
           Expanded(
             child: GestureDetector(
+              key: widget.migration != null
+                  ? const ValueKey('migration-open-editor')
+                  : null,
               onTap: () => setState(() => _editorExpanded = true),
               child: Container(
                 padding: const EdgeInsets.symmetric(
@@ -4061,48 +5400,52 @@ class _RPRoomScreenState extends State<RPRoomScreen>
               ),
             ),
           ),
-          GestureDetector(
-            onTap: _showCharacterSwitcher,
-            child: Container(
-              margin: const EdgeInsets.only(left: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-              decoration: BoxDecoration(
-                border: Border.all(
-                  color: _activeCharacter != null
-                      ? charColor.withValues(alpha: 0.5)
-                      : cAsh,
+          if (widget.migration == null || _secureToolsReady)
+            GestureDetector(
+              onTap: _showCharacterSwitcher,
+              child: Container(
+                margin: const EdgeInsets.only(left: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 12,
                 ),
-                color: _activeCharacter != null
-                    ? charColor.withValues(alpha: 0.08)
-                    : Colors.transparent,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.person_outline,
-                    size: 16,
-                    color: _activeCharacter != null ? charColor : cSmoke,
+                decoration: BoxDecoration(
+                  border: Border.all(
+                    color: _activeCharacter != null
+                        ? charColor.withValues(alpha: 0.5)
+                        : cAsh,
                   ),
-                  const SizedBox(width: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 100),
-                    child: Text(
-                      _activeCharacter?.name ?? 'Self',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 9,
-                        color: _activeCharacter != null ? charColor : cSmoke,
-                        letterSpacing: 1,
+                  color: _activeCharacter != null
+                      ? charColor.withValues(alpha: 0.08)
+                      : Colors.transparent,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.person_outline,
+                      size: 16,
+                      color: _activeCharacter != null ? charColor : cSmoke,
+                    ),
+                    const SizedBox(width: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 100),
+                      child: Text(
+                        _activeCharacter?.name ?? 'Self',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 9,
+                          color: _activeCharacter != null ? charColor : cSmoke,
+                          letterSpacing: 1,
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -4111,8 +5454,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
   Widget _buildFullEditor() {
     final charColor =
         _activeCharacter?.accentColor ?? _editingTextColor ?? _fontColor;
-    final displayName =
-        _activeCharacter?.name ?? _editingSpeakerName ?? 'You';
+    final displayName = _activeCharacter?.name ?? _editingSpeakerName ?? 'You';
     final editorCharacterName =
         _activeCharacter?.name ?? _editingSpeakerName ?? '';
     return Container(
@@ -4149,15 +5491,17 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                   ),
                   const Spacer(),
                   LoreTap(
-                    onTap: () => setState(() {
-                      _editingPostId = null;
-                      _editingSpeakerName = null;
-                      _editingTextColor = null;
-                      _editorCtrl.text = '';
-                      _pendingPlain = '';
-                      _pendingRuns = null;
-                      _boxKey = UniqueKey();
-                    }),
+                    onTap: widget.migration != null
+                        ? _cancelMigrationEdit
+                        : () => setState(() {
+                            _editingPostId = null;
+                            _editingSpeakerName = null;
+                            _editingTextColor = null;
+                            _editorCtrl.text = '';
+                            _pendingPlain = '';
+                            _pendingRuns = null;
+                            _boxKey = UniqueKey();
+                          }),
                     child: const Text(
                       'cancel',
                       style: TextStyle(
@@ -4337,7 +5681,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
               ),
             ),
           if (_quotingPostId != null) _buildQuotePreview(),
-          _buildFormattingBar(),
+          if (widget.migration == null || _secureToolsReady) _buildFormattingBar(),
           Container(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
             child: ScrollConfiguration(
@@ -4351,7 +5695,9 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                     final isCtrl =
                         HardwareKeyboard.instance.isControlPressed ||
                         HardwareKeyboard.instance.isMetaPressed;
-                    if (isCtrl && event.logicalKey == LogicalKeyboardKey.keyB) {
+                    if (widget.migration == null &&
+                        isCtrl &&
+                        event.logicalKey == LogicalKeyboardKey.keyB) {
                       if (MediaQuery.sizeOf(context).width >= 900) {
                         setState(
                           () => _desktopLogCollapsed = !_desktopLogCollapsed,
@@ -4361,7 +5707,9 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                       }
                       return KeyEventResult.handled;
                     }
-                    if (isCtrl && event.logicalKey == LogicalKeyboardKey.keyT) {
+                    if (widget.migration == null &&
+                        isCtrl &&
+                        event.logicalKey == LogicalKeyboardKey.keyT) {
                       if (MediaQuery.sizeOf(context).width >= 900) {
                         setState(
                           () =>
@@ -4393,6 +5741,8 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                   key: _boxKey,
                   initialText: _editorCtrl.text,
                   initialRuns: _pendingRuns,
+                  preserveUnnamedSpeakers:
+                      widget.migration != null && _editingPostId != null,
                   characterColor: _activeCharacter != null
                       ? _activeCharacter!.accentColor
                       : _editingTextColor ?? _fontColor,
@@ -4406,6 +5756,7 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                   },
                   onRunsChanged: (runs) {
                     _pendingRuns = runs;
+                    _scheduleSecureDraft();
                   },
                   onPost: (runs, plain) {
                     _pendingRuns = runs;
@@ -4449,17 +5800,19 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                 ),
                 const Spacer(),
                 GestureDetector(
-                  onTap: () => setState(() {
-                    _editorExpanded = false;
-                    _quotingPostId = null;
-                    _editingPostId = null;
-                    _editingSpeakerName = null;
-                    _editingTextColor = null;
-                    _editorCtrl.text = '';
-                    _pendingPlain = '';
-                    _pendingRuns = null;
-                    _boxKey = UniqueKey();
-                  }),
+                  onTap: widget.migration != null && _editingPostId != null
+                      ? _cancelMigrationEdit
+                      : () => setState(() {
+                          _editorExpanded = false;
+                          _quotingPostId = null;
+                          _editingPostId = null;
+                          _editingSpeakerName = null;
+                          _editingTextColor = null;
+                          _editorCtrl.text = '';
+                          _pendingPlain = '';
+                          _pendingRuns = null;
+                          _boxKey = UniqueKey();
+                        }),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
@@ -4479,7 +5832,13 @@ class _RPRoomScreenState extends State<RPRoomScreen>
                   ),
                 ),
                 LoreTap(
-                  onTap: _sending ? null : _submitFromBox,
+                  onTap:
+                      _sending ||
+                          (widget.migration != null &&
+                              (_migrationNeedsRefresh ||
+                                  _migrationEditConflict))
+                      ? null
+                      : _submitFromBox,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 16,
@@ -4887,14 +6246,16 @@ class _RPRoomScreenState extends State<RPRoomScreen>
       ).saveTo(location.path);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Story exported. Keep the file private.')),
+          const SnackBar(
+            content: Text('Story exported. Keep the file private.'),
+          ),
         );
       }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Story export failed: $error')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Story export failed: $error')));
       }
     } finally {
       if (mounted) setState(() => _exportingStory = false);
@@ -5960,11 +7321,7 @@ class _CharacterSwitcherCard extends StatelessWidget {
                     children: [
                       // Image (supports GIFs automatically)
                       if (avatarUrl != null)
-                        Image.network(
-                          avatarUrl!,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => const SizedBox(),
-                        )
+                        PrivateImage(avatarUrl!)
                       else
                         Container(
                           color: cInk,
@@ -6353,6 +7710,7 @@ class _PostCard extends StatefulWidget {
   final void Function(String selectedText)? onSelectionChanged;
 
   const _PostCard({
+    super.key,
     required this.post,
     required this.isExpanded,
     required this.onTap,
@@ -6489,6 +7847,9 @@ class _PostCardState extends State<_PostCard>
                   ),
                 ),
               GestureDetector(
+                key: widget.key == null
+                    ? null
+                    : ValueKey('migration-post-header-${post.id}'),
                 onLongPress: widget.onLongPress,
                 behavior: HitTestBehavior.opaque,
                 child: Padding(
@@ -6496,7 +7857,7 @@ class _PostCardState extends State<_PostCard>
                   child: Row(
                     children: [
                       Wrap(
-                       spacing: 10,
+                        spacing: 10,
                         children: speakers.map((speaker) {
                           return Text(
                             speaker.toUpperCase(),

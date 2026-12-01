@@ -502,7 +502,7 @@ class _StagedAccountDemoState extends State<StagedAccountDemo> {
         return [
           const Text('Set up encryption'),
           const Text(
-            'Choose a PIN of at least six digits. You will also receive a separate recovery key.',
+            'Enter the current password for your Lore account (the one you used with your email), not your email inbox password. Then choose a new PIN of at least six digits. You will also receive a separate recovery key.',
           ),
           const Text(
             'If setup was interrupted after creating keys, check existing setup and replace the lost recovery key after unlocking.',

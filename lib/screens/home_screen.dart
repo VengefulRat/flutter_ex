@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:share_plus/share_plus.dart';
@@ -20,16 +21,22 @@ import '../widgets/block_style_sheet.dart';
 import '../widgets/colour_picker.dart';
 import '../widgets/holo_card_v2.dart';
 import '../widgets/floating_menu.dart';
+import '../widgets/private_image.dart';
 import '../services/auth_service.dart';
 import '../services/firestore_service.dart';
+import '../services/staged_room_invites.dart';
 import '../services/sandbox_sync.dart';
 import '../services/sound_service.dart';
 import '../services/update_service.dart';
+import '../services/secure_room_media.dart';
+import '../services/staged_room_key_service.dart';
 import 'rp_room.dart';
+import 'secure_room_screen.dart';
 import 'fantasy_room_preview.dart';
 import 'sandbox_screen.dart';
 import 'brainstorm_room.dart';
 import 'login_screen.dart';
+import 'account_screen.dart';
 import 'diary_screen.dart';
 import 'settings_screen.dart';
 import 'card_discovery_screen.dart';
@@ -56,7 +63,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (profile == null) return '';
     final tags = (profile['tags'] as List<dynamic>? ?? [])
         .whereType<Map>()
-        .map((t) => t['label'] as String? ?? '')
+        .map((t) => t['label'] is String ? t['label'] as String : '')
         .where((s) => s.isNotEmpty)
         .toList();
     if (tags.isNotEmpty) return tags.join(' · ');
@@ -85,6 +92,7 @@ class _HomeScreenState extends State<HomeScreen>
   StreamSubscription? _sessionsSub;
   StreamSubscription? _notifsSub;
   StreamSubscription? _fcmOpenedAppSub;
+  StreamSubscription<User?>? _accountSub;
   Timer? _updateCheckTimer;
 
   @override
@@ -110,7 +118,28 @@ class _HomeScreenState extends State<HomeScreen>
     _fadeCtrl.forward();
     appSettings.addListener(_onSettingsChanged);
     _loadData();
-    _setupFCMRouting();
+    final secureAccount = _auth.secureAccount;
+    if (secureAccount == null) {
+      _setupFCMRouting();
+    } else {
+      _accountSub = FirebaseAuth.instance.authStateChanges().listen((user) {
+        if (user == null || user.isAnonymous || user.uid != secureAccount.uid) {
+          _auth.clearSecureAccount();
+          if (mounted) {
+            Navigator.of(context).pushAndRemoveUntil(
+              fadeRoute(const AccountScreen()),
+              (_) => false,
+            );
+          }
+        }
+      }, onError: (Object error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not monitor account: $error')),
+          );
+        }
+      });
+    }
     _initialChecks();
   }
 
@@ -120,6 +149,7 @@ class _HomeScreenState extends State<HomeScreen>
   /// Lock-on-start is now handled by the splash screen before home
   /// mounts, so this only does the remote-sign-out check.
   Future<void> _initialChecks() async {
+    if (_auth.secureAccount != null) return;
     debugPrint('🔍 [MAIN] _initialChecks STARTED');
 
     final valid = await _auth.verifySessionVersion();
@@ -164,6 +194,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) async {
+    if (_auth.secureAccount != null) return;
     if (state == AppLifecycleState.paused) {
       await _auth.saveBackgroundTimestamp();
       await _auth.updatePresence('away'); // <--- ADDED
@@ -272,7 +303,17 @@ class _HomeScreenState extends State<HomeScreen>
     final code = _auth.currentCode;
     if (code == null) return;
 
-    final profile = await _fs.getProfile(code);
+    Map<String, dynamic>? profile;
+    try {
+      profile = await _fs.getProfile(code);
+    } on FirebaseException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load profile: ${error.message ?? error.code}')),
+        );
+      }
+      return;
+    }
     if (mounted) setState(() => _profile = profile);
 
     if (profile != null) {
@@ -284,8 +325,8 @@ class _HomeScreenState extends State<HomeScreen>
       _CardState.tags = (tagList ?? [])
           .whereType<Map>()
           .map((t) {
-            final label = t['label'] as String? ?? '';
-            final color = t['color'] as int? ?? cGold.toARGB32();
+            final label = t['label'] is String ? t['label'] as String : '';
+            final color = t['color'] is int ? t['color'] as int : cGold.toARGB32();
             return _TagData(label, Color(color));
           })
           .where((t) => t.label.isNotEmpty)
@@ -319,8 +360,12 @@ class _HomeScreenState extends State<HomeScreen>
     await _sessionsSub?.cancel();
     _sessionsSub = _fs.mySessions().listen((sessions) async {
       if (!mounted) return;
-      final blocked = await _fs.getBlockedCodes(code);
-      final blockedBy = await _fs.getWhoBlockedMe(code);
+      final blocked = _auth.secureAccount == null
+          ? await _fs.getBlockedCodes(code)
+          : <String>[];
+      final blockedBy = _auth.secureAccount == null
+          ? await _fs.getWhoBlockedMe(code)
+          : <String>[];
       final hiddenCodes = <String>{...blocked, ...blockedBy};
       final rps = <_RPData>[];
       final brains = <_RPData>[];
@@ -356,6 +401,8 @@ class _HomeScreenState extends State<HomeScreen>
           title: (s['title'] as String?) ?? '',
           summary: (s['summary'] as String?) ?? '', // <-- ADD
           backgroundUrl: s['backgroundUrl'] as String?, // <-- ADD
+          cardRevision: s['cardRevision'] is int ? s['cardRevision'] as int : 0,
+          cardError: s['cardError'] as String?,
         );
         if (status == 'brainstorm') {
           brains.add(item);
@@ -369,6 +416,12 @@ class _HomeScreenState extends State<HomeScreen>
           _brainstorms = brains;
           _recomputeContinue();
         });
+      }
+    }, onError: (Object error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load rooms: $error')),
+        );
       }
     });
 
@@ -384,16 +437,35 @@ class _HomeScreenState extends State<HomeScreen>
                 n['read'] as bool? ?? false,
                 id: n['id'] as String? ?? '',
                 type: n['type'] as String? ?? '',
-                data: Map<String, dynamic>.from(n['data'] as Map? ?? {}),
+                data: _auth.secureAccount == null
+                    ? Map<String, dynamic>.from(n['data'] as Map? ?? {})
+                    : {
+                        'requestId': n['requestId'],
+                        'sessionId': n['sessionId'],
+                      },
               ),
             )
             .toList();
       });
+    }, onError: (Object error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load notifications: $error')),
+        );
+      }
     });
   }
 
   void _onSettingsChanged() {
     if (mounted) setState(() {});
+  }
+
+  bool _legacyFeatureAvailable(String name) {
+    if (_auth.secureAccount == null) return true;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$name is not connected to the new backend yet.')),
+    );
+    return false;
   }
 
   Future<void> _refreshProfile() async {
@@ -464,17 +536,7 @@ class _HomeScreenState extends State<HomeScreen>
       'Roleplays',
       _RoleplaysContent(
         roleplays: _roleplays,
-        onEnter: (rp) => Navigator.of(context).push(
-          fadeRoute(
-            RPRoomScreen(
-              partnerName: rp.partner,
-              partnerCode: rp.partnerCode,
-              genre: rp.genre,
-              sessionId: rp.id,
-              title: rp.title,
-            ),
-          ),
-        ),
+        onEnter: _enterRoleplay,
         onArchive: (rp) async {
           await _fs.updateSessionStatus(rp.id, 'archived');
         },
@@ -485,6 +547,7 @@ class _HomeScreenState extends State<HomeScreen>
           await _fs.deleteSessionCompletely(rp.id);
         },
         onBlock: (rp) {
+          if (!_legacyFeatureAvailable('Blocking')) return;
           showBlockDialog(
             context: context,
             partnerName: rp.partner,
@@ -495,6 +558,25 @@ class _HomeScreenState extends State<HomeScreen>
         },
       ),
     );
+  }
+
+  void _enterRoleplay(_RPData rp) {
+    final Widget room = _auth.secureAccount == null
+        ? RPRoomScreen(
+            partnerName: rp.partner,
+            partnerCode: rp.partnerCode,
+            genre: rp.genre,
+            sessionId: rp.id,
+            title: rp.title,
+          )
+        : SecureRoomScreen(
+            partnerName: rp.partner,
+            partnerCode: rp.partnerCode,
+            genre: rp.genre,
+            sessionId: rp.id,
+            title: rp.title,
+          );
+    Navigator.of(context).push(fadeRoute(room));
   }
 
   void _openBrainstorms() {
@@ -634,6 +716,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   @override
   void dispose() {
+    _accountSub?.cancel();
     _sessionsSub?.cancel();
     _notifsSub?.cancel();
     _fcmOpenedAppSub?.cancel();
@@ -1014,9 +1097,9 @@ class _HomeScreenState extends State<HomeScreen>
                                       bgColor: appSettings.bgColor,
                                       maxTiltDegrees: 15,
                                       child: LoreTap(
-                                        onTap: () => Navigator.of(
-                                          context,
-                                        ).push(fadeRoute(const DiaryScreen())),
+                                        onTap: () {
+                                          Navigator.of(context).push(fadeRoute(const DiaryScreen()));
+                                        },
                                         child: Container(
                                           width: 82,
                                           height: 82,
@@ -1228,9 +1311,9 @@ class _HomeScreenState extends State<HomeScreen>
                       Tooltip(
                         message: 'Diary',
                         child: LoreTap(
-                          onTap: () => Navigator.of(
-                            context,
-                          ).push(fadeRoute(const DiaryScreen())),
+                          onTap: () {
+                            Navigator.of(context).push(fadeRoute(const DiaryScreen()));
+                          },
                           child: Container(
                             width: 56,
                             height: 56,
@@ -1335,19 +1418,7 @@ class _HomeScreenState extends State<HomeScreen>
       });
     if (active.isEmpty) return const SizedBox.shrink();
     final first = active.first;
-    void openRp(_RPData rp) {
-      Navigator.of(context).push(
-        fadeRoute(
-          RPRoomScreen(
-            partnerName: rp.partner,
-            partnerCode: rp.partnerCode,
-            genre: rp.genre,
-            sessionId: rp.id,
-            title: rp.title,
-          ),
-        ),
-      );
-    }
+    void openRp(_RPData rp) => _enterRoleplay(rp);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -2107,17 +2178,7 @@ class _HomeScreenState extends State<HomeScreen>
           title: 'Roleplays',
           child: _RoleplaysContent(
             roleplays: _roleplays,
-            onEnter: (rp) => Navigator.of(context).push(
-              fadeRoute(
-                RPRoomScreen(
-                  partnerName: rp.partner,
-                  partnerCode: rp.partnerCode,
-                  genre: rp.genre,
-                  sessionId: rp.id,
-                  title: rp.title,
-                ),
-              ),
-            ),
+            onEnter: _enterRoleplay,
             onArchive: (rp) async {
               await _fs.updateSessionStatus(rp.id, 'archived');
             },
@@ -2125,6 +2186,7 @@ class _HomeScreenState extends State<HomeScreen>
               await _fs.updateSessionStatus(rp.id, 'active');
             },
             onBlock: (rp) {
+              if (!_legacyFeatureAvailable('Blocking')) return;
               showBlockDialog(
                 context: context,
                 partnerName: rp.partner,
@@ -2482,6 +2544,8 @@ class _RPData {
   final String title;
   final String summary;
   final String? backgroundUrl;
+  final int cardRevision;
+  final String? cardError;
 
   const _RPData(
     this.partner,
@@ -2495,6 +2559,8 @@ class _RPData {
     this.title = '',
     this.summary = '',
     this.backgroundUrl,
+    this.cardRevision = 0,
+    this.cardError,
   });
 
   bool get isArchived => status == 'archived';
@@ -2512,6 +2578,8 @@ class _RPData {
     title: title,
     summary: summary,
     backgroundUrl: backgroundUrl,
+    cardRevision: cardRevision,
+    cardError: cardError,
   );
 }
 
@@ -2606,6 +2674,14 @@ class _RoleplaysContentState extends State<_RoleplaysContent> {
   void initState() {
     super.initState();
     _items = List.of(widget.roleplays);
+  }
+
+  @override
+  void didUpdateWidget(_RoleplaysContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.roleplays != widget.roleplays) {
+      _items = List.of(widget.roleplays);
+    }
   }
 
   List<_RPData> get _visible =>
@@ -2856,6 +2932,15 @@ class _RoleplaysContentState extends State<_RoleplaysContent> {
               color: cGold,
               onTap: () {
                 Navigator.of(ctx).pop();
+                if (rp.cardError != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(
+                      'Could not load this story card: ${rp.cardError}. '
+                      'Restart the app to retry.',
+                    )),
+                  );
+                  return;
+                }
                 Navigator.of(context).push(
                   fadeRoute(
                     _RPEditorScreen(
@@ -4367,7 +4452,9 @@ class _ProfileContentState extends State<_ProfileContent> {
             );
             if (confirm == true && context.mounted) {
               await appSettings.flushToCloud();
-              await SandboxSync.flush();
+              if (_auth.secureAccount == null) {
+                await SandboxSync.flush();
+              }
               await _auth.releaseDeviceLock();
               await _auth.signOut();
               if (context.mounted) {
@@ -4395,7 +4482,9 @@ class _ProfileContentState extends State<_ProfileContent> {
         LoreTap(
           onTap: () async {
             await appSettings.flushToCloud();
-            await SandboxSync.flush();
+            if (AuthService().secureAccount == null) {
+              await SandboxSync.flush();
+            }
             await AuthService().signOut();
             if (context.mounted) {
               Navigator.of(context).pushAndRemoveUntil(
@@ -4617,7 +4706,82 @@ class _NotificationsContentState extends State<_NotificationsContent> {
     await _fs.markNotificationRead(id);
   }
 
+  Future<void> _openSecureRoom(String sessionId, {bool openOoc = false}) async {
+    try {
+      final account = _auth.secureAccount;
+      if (account == null || sessionId.isEmpty) {
+        throw StateError('The room is not available.');
+      }
+      final snapshot = await FirebaseFirestore.instance
+          .collection('sessions_v2')
+          .doc(sessionId)
+          .get(const GetOptions(source: Source.server));
+      final participants = snapshot.data()?['participants'];
+      if (participants is! List ||
+          participants.length != 2 ||
+          participants.any((p) => p is! String) ||
+          !participants.contains(account.code)) {
+        throw StateError('The room participants are invalid.');
+      }
+      final partnerCode = participants.cast<String>().firstWhere(
+        (code) => code != account.code,
+        orElse: () => '',
+      );
+      if (partnerCode.isEmpty) {
+        throw StateError('The room partner is missing.');
+      }
+      final profile = await _fs.getProfile(partnerCode);
+      if (_auth.secureAccount?.uid != account.uid ||
+          FirebaseAuth.instance.currentUser?.uid != account.uid) {
+        throw StateError('The signed-in account changed.');
+      }
+      if (!mounted) return;
+      final name = profile?['displayNameOriginal'];
+      final knownRoom = _roleplays.where((room) => room.id == sessionId);
+      final room = knownRoom.isEmpty ? null : knownRoom.first;
+      await Navigator.of(context).push(
+        fadeRoute(SecureRoomScreen(
+          partnerName: name is String ? name : partnerCode,
+          partnerCode: partnerCode,
+          genre: room?.genre ?? '',
+          sessionId: sessionId,
+          title: room?.title ?? '',
+          openOocOnLoad: openOoc,
+        )),
+      );
+    } on FirebaseException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open room: ${error.message ?? error.code}')),
+        );
+      }
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open room: ${error.message}')),
+        );
+      }
+    }
+  }
+
   Future<String> _respond(_NotifData n, bool accepted) async {
+    final secure = _auth.secureAccount;
+    if (secure != null) {
+      final requestId = n.data['requestId'];
+      if (requestId is! String || requestId.isEmpty) {
+        throw StateError('The invitation reference is missing.');
+      }
+      await StagedRoomInvites.production(
+        auth: FirebaseAuth.instance,
+        firestore: FirebaseFirestore.instance,
+        accountUid: secure.uid,
+      ).respond(requestId, accept: accepted);
+      final request = await FirebaseFirestore.instance
+          .collection('interests_v2').doc(requestId).get();
+      await _markRead(n.id);
+      final sessionId = request.data()?['sessionId'];
+      return sessionId is String ? sessionId : '';
+    }
     final fromCode = n.data['fromCode'] as String? ?? '';
     final genre = n.data['genre'] as String? ?? '';
     if (fromCode.isEmpty) return '';
@@ -4645,6 +4809,31 @@ class _NotificationsContentState extends State<_NotificationsContent> {
     await _markRead(n.id);
     if (accepted && sessionId.isNotEmpty) sounds.play(SoundKey.sessionAccept);
     return sessionId;
+  }
+
+  Future<String?> _respondSafely(_NotifData n, bool accepted) async {
+    try {
+      return await _respond(n, accepted);
+    } on FirebaseException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not respond: ${error.message ?? error.code}')),
+        );
+      }
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not respond: ${error.message}')),
+        );
+      }
+    } on ArgumentError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not respond: ${error.message}')),
+        );
+      }
+    }
+    return null;
   }
 
   @override
@@ -4748,9 +4937,14 @@ class _NotificationsContentState extends State<_NotificationsContent> {
               onTap: (isRpPost || isBrainstorm || isOoc)
                   ? () async {
                       await _markRead(n.id);
+                      if (!mounted) return;
                       setState(() => n.read = true);
                       final sessionId = n.data['sessionId'] as String? ?? '';
                       if (!context.mounted || sessionId.isEmpty) return;
+                      if ((isRpPost || isOoc) && _auth.secureAccount != null) {
+                        await _openSecureRoom(sessionId, openOoc: isOoc);
+                        return;
+                      }
                       final session = _roleplays.firstWhere(
                         (r) => r.id == sessionId,
                         orElse: () => _brainstorms.firstWhere(
@@ -4946,7 +5140,8 @@ class _NotificationsContentState extends State<_NotificationsContent> {
                               Expanded(
                                 child: LoreTap(
                                   onTap: () async {
-                                    await _respond(n, false);
+                                    final result = await _respondSafely(n, false);
+                                    if (!mounted || result == null) return;
                                     setState(() => n.read = true);
                                   },
                                   child: Container(
@@ -4974,9 +5169,12 @@ class _NotificationsContentState extends State<_NotificationsContent> {
                               Expanded(
                                 child: LoreTap(
                                   onTap: () async {
-                                    final sessionId = await _respond(n, true);
+                                    final sessionId = await _respondSafely(n, true);
+                                    if (!mounted || sessionId == null) return;
                                     setState(() => n.read = true);
-                                    if (context.mounted) {
+                                    if (context.mounted && _auth.secureAccount != null) {
+                                      await _openSecureRoom(sessionId);
+                                    } else if (context.mounted) {
                                       showSessionStartChoice(
                                         context,
                                         partnerName:
@@ -5098,13 +5296,18 @@ class _NotificationsContentState extends State<_NotificationsContent> {
                           ),
                         ],
 
-                        if (isAccepted && !n.read) ...[
+                        if (isAccepted && (!n.read || _auth.secureAccount != null)) ...[
                           const SizedBox(height: 8),
                           LoreTap(
                             onTap: () async {
                               await _markRead(n.id);
+                              if (!mounted) return;
                               setState(() => n.read = true);
                               if (context.mounted) {
+                                if (_auth.secureAccount != null) {
+                                  await _openSecureRoom(n.data['sessionId'] as String? ?? '');
+                                  return;
+                                }
                                 final sessionId =
                                     n.data['sessionId'] as String? ?? '';
                                 showSessionStartChoice(
@@ -5117,9 +5320,11 @@ class _NotificationsContentState extends State<_NotificationsContent> {
                                 );
                               }
                             },
-                            child: const Text(
-                              'Tap to choose how to begin →',
-                              style: TextStyle(
+                            child: Text(
+                              _auth.secureAccount == null
+                                  ? 'Tap to choose how to begin →'
+                                  : 'Open the room →',
+                              style: const TextStyle(
                                 fontFamily: 'monospace',
                                 fontSize: 9,
                                 color: cGold,
@@ -5231,30 +5436,50 @@ class _RequestCardEditorState extends State<_RequestCardEditor>
   }
 
   void _save() async {
-    _CardState.bio = _bioCtrl.text.trim();
-    _CardState.writingStyle = _styleCtrl.text.trim();
-    _CardState.frequency = _freqCtrl.text.trim();
+    final bio = _bioCtrl.text.trim();
+    final style = _styleCtrl.text.trim();
+    final frequency = _freqCtrl.text.trim();
+    try {
+      if (AuthService().currentCode == null) {
+        throw StateError('Sign in again before saving your request card.');
+      }
+      await FirestoreService().updateProfile({
+        'bio': bio,
+        'writingStyle': style,
+        'postFrequency': frequency,
+        'accentColor': _CardState.accentColor.toARGB32(),
+        'bgTint': _CardState.bgTint.toARGB32(),
+        'borderStyle': _CardState.borderStyle.name,
+        'tags': _CardState.tags
+            .map((t) => {'label': t.label, 'color': t.color.toARGB32()})
+            .toList(),
+        // ── TCG card frame + foil ──
+        'requestCardSeed': _CardState.frameSeed,
+        'requestCardGlow': _CardState.frameGlow,
+        'requestCardOrnate': _CardState.frameOrnate,
+        'requestCardDense': _CardState.frameDense,
+        'requestCardFoil': _CardState.foilEnabled,
+        'requestCardFoilLevel': _CardState.foilIntensity,
+      });
+    } on FirebaseException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save request card: ${error.message ?? error.code}')),
+        );
+      }
+      return;
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save request card: ${error.message}')),
+        );
+      }
+      return;
+    }
 
-    // Persist to Firestore
-    await FirestoreService().updateProfile({
-      'bio': _CardState.bio,
-      'writingStyle': _CardState.writingStyle,
-      'postFrequency': _CardState.frequency,
-      'accentColor': _CardState.accentColor.toARGB32(),
-      'bgTint': _CardState.bgTint.toARGB32(),
-      'borderStyle': _CardState.borderStyle.name,
-      'tags': _CardState.tags
-          .map((t) => {'label': t.label, 'color': t.color.toARGB32()})
-          .toList(),
-      // ── TCG card frame + foil ──
-      'requestCardSeed': _CardState.frameSeed,
-      'requestCardGlow': _CardState.frameGlow,
-      'requestCardOrnate': _CardState.frameOrnate,
-      'requestCardDense': _CardState.frameDense,
-      'requestCardFoil': _CardState.foilEnabled,
-      'requestCardFoilLevel': _CardState.foilIntensity,
-    });
-
+    _CardState.bio = bio;
+    _CardState.writingStyle = style;
+    _CardState.frequency = frequency;
     _CardState.bump();
     if (mounted) Navigator.of(context).pop();
   }
@@ -6426,29 +6651,7 @@ class _RPSelectionCard extends StatelessWidget {
                     children: [
                       // 1. Background Image (if any)
                       if (rp.backgroundUrl != null)
-                        Image.network(
-                          rp.backgroundUrl!,
-                          fit: BoxFit.cover,
-                          loadingBuilder: (context, child, progress) {
-                            if (progress == null) return child;
-                            return const Center(
-                              child: CircularProgressIndicator(
-                                color: cGold,
-                                strokeWidth: 1.5,
-                              ),
-                            );
-                          },
-                          errorBuilder: (_, _, _) => Container(
-                            color: cInk, // Fallback background
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image_outlined,
-                                color: cAsh,
-                                size: 24,
-                              ),
-                            ),
-                          ),
-                        ),
+                        PrivateImage(rp.backgroundUrl!),
 
                       // ADD THIS BADGE
                       if (overrideBadge != null && overrideBadge! > 1)
@@ -6515,6 +6718,11 @@ class _RPSelectionCard extends StatelessWidget {
                             ),
 
                             // Summary (if any)
+                            if (rp.cardError != null)
+                              const Text(
+                                'Card could not be loaded',
+                                style: TextStyle(color: cEmber, fontSize: 9),
+                              ),
                             if (rp.summary.isNotEmpty) ...[
                               const SizedBox(height: 6),
                               Text(
@@ -6597,6 +6805,7 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
   late TextEditingController _summaryCtrl;
   String? _bgUrl;
   bool _uploading = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -6614,24 +6823,38 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
   }
 
   Future<void> _pickImage() async {
-    final picker = ImagePicker();
-    final image = await picker.pickImage(source: ImageSource.gallery);
-    if (image == null) return;
-
-    final bytes = await image.readAsBytes();
-    if (!mounted) return;
-    setState(() => _uploading = true);
-
     try {
-      final ref = FirebaseStorage.instance.ref().child(
-        'sessions/${widget.rp.id}/background.jpg',
-      );
-      await ref.putData(bytes);
-      final url = await ref.getDownloadURL();
-
-      final freshUrl = '$url?v=${DateTime.now().millisecondsSinceEpoch}';
-      await NetworkImage(url).evict();
-
+      final picker = ImagePicker();
+      final image = await picker.pickImage(source: ImageSource.gallery);
+      if (image == null || !mounted) return;
+      setState(() => _uploading = true);
+      final bytes = await image.readAsBytes();
+      final account = AuthService().secureAccount;
+      final identity = AuthService().secureIdentity;
+      String freshUrl;
+      if (account != null) {
+        if (identity == null) throw StateError('Unlock your account again.');
+        final id = await SecureRoomMedia(
+          auth: FirebaseAuth.instance,
+          keys: StagedRoomKeyService.production(
+            auth: FirebaseAuth.instance,
+            firestore: FirebaseFirestore.instance,
+          ),
+          identity: identity,
+          accountUid: account.uid,
+          sessionId: widget.rp.id,
+        ).upload(bytes);
+        freshUrl = '${SecureRoomMedia.prefix}${widget.rp.id}:$id';
+      } else {
+        final ref = FirebaseStorage.instance.ref().child(
+          'sessions/${widget.rp.id}/background.jpg',
+        );
+        await ref.putData(bytes);
+        final url = await ref.getDownloadURL();
+        freshUrl = '$url?v=${DateTime.now().millisecondsSinceEpoch}';
+        await NetworkImage(url).evict();
+      }
+      if (!mounted) return;
       setState(() {
         _bgUrl = freshUrl;
         _uploading = false;
@@ -6652,33 +6875,49 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
     }
   }
 
-  void _save() async {
+  Future<void> _save() async {
+    if (_saving || _uploading) return;
     final newTitle = _titleCtrl.text.trim();
     final newSummary = _summaryCtrl.text.trim();
-
-    await FirestoreService().updateSessionDetails(
-      widget.rp.id,
-      title: newTitle,
-      summary: newSummary,
-      backgroundUrl: _bgUrl,
-    );
-
-    final updated = _RPData(
-      widget.rp.partner,
-      widget.rp.partnerCode,
-      widget.rp.genre,
-      widget.rp.posts,
-      widget.rp.yourTurn,
-      id: widget.rp.id,
-      lastPostAt: widget.rp.lastPostAt,
-      status: widget.rp.status,
-      title: newTitle,
-      summary: newSummary,
-      backgroundUrl: _bgUrl,
-    );
-
-    widget.onSave(updated);
-    if (mounted) Navigator.of(context).pop();
+    setState(() => _saving = true);
+    try {
+      await FirestoreService().updateSessionDetails(
+        widget.rp.id,
+        title: newTitle,
+        summary: newSummary,
+        backgroundUrl: _bgUrl,
+        cardRevision: widget.rp.cardRevision,
+      );
+      if (!mounted) return;
+      final updated = _RPData(
+        widget.rp.partner,
+        widget.rp.partnerCode,
+        widget.rp.genre,
+        widget.rp.posts,
+        widget.rp.yourTurn,
+        id: widget.rp.id,
+        lastPostAt: widget.rp.lastPostAt,
+        status: widget.rp.status,
+        title: newTitle,
+        summary: newSummary,
+        backgroundUrl: _bgUrl,
+        cardRevision: AuthService().secureAccount == null
+            ? 0
+            : widget.rp.cardRevision + 1,
+      );
+      widget.onSave(updated);
+      Navigator.of(context).pop();
+    } catch (error) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(
+            'Could not save this card: $error. If it changed elsewhere, '
+            'copy your edits, reopen the card, and try again.',
+          )),
+        );
+      }
+    }
   }
 
   @override
@@ -6696,7 +6935,9 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
               child: Row(
                 children: [
                   GestureDetector(
-                    onTap: () => Navigator.pop(context),
+                    onTap: _saving || _uploading
+                        ? null
+                        : () => Navigator.pop(context),
                     child: const Icon(
                       Icons.arrow_back_ios,
                       color: cSmoke,
@@ -6715,16 +6956,16 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
                   ),
                   const Spacer(),
                   GestureDetector(
-                    onTap: _save,
+                    onTap: _saving || _uploading ? null : _save,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 8,
                       ),
                       color: cParchment,
-                      child: const Text(
-                        'Save',
-                        style: TextStyle(
+                      child: Text(
+                        _saving ? 'Saving...' : 'Save',
+                        style: const TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 10,
                           color: cVoid,
@@ -6744,7 +6985,7 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
                   children: [
                     Center(
                       child: GestureDetector(
-                        onTap: _uploading ? null : _pickImage,
+                        onTap: _uploading || _saving ? null : _pickImage,
                         child: Container(
                           width: 200,
                           height: 280, // 5:7 ratio
@@ -6752,21 +6993,14 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
                             color: cInk,
                             border: Border.all(color: cAsh),
                             borderRadius: BorderRadius.circular(8),
-                            image: _bgUrl != null
-                                ? DecorationImage(
-                                    image: NetworkImage(_bgUrl!),
-                                    fit: BoxFit.cover,
-                                  )
-                                : null,
                           ),
-                          child: _uploading
-                              ? const Center(
-                                  child: CircularProgressIndicator(
-                                    color: cGold,
-                                  ),
-                                )
-                              : (_bgUrl == null
-                                    ? const Center(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: _uploading
+                              ? const Center(child: CircularProgressIndicator(color: cGold))
+                              : (_bgUrl != null
+                                    ? PrivateImage(_bgUrl!)
+                                    : const Center(
                                         child: Column(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
@@ -6787,8 +7021,8 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
                                             ),
                                           ],
                                         ),
-                                      )
-                                    : null),
+                                      )),
+                          ),
                         ),
                       ),
                     ),
@@ -6805,6 +7039,7 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
                     const SizedBox(height: 8),
                     TextField(
                       controller: _titleCtrl,
+                      enabled: !_saving,
                       style: const TextStyle(
                         fontSize: 16,
                         color: cParchment,
@@ -6835,6 +7070,7 @@ class _RPEditorScreenState extends State<_RPEditorScreen> {
                     const SizedBox(height: 8),
                     TextField(
                       controller: _summaryCtrl,
+                      enabled: !_saving,
                       maxLines: 4,
                       style: const TextStyle(
                         fontSize: 14,

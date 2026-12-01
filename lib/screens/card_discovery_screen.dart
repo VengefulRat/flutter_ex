@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
 import '../theme.dart';
 import '../settings.dart';
 import '../widgets/shared.dart';
@@ -45,7 +47,9 @@ class _CardData {
 
 _CardData _cardFromFirestore(Map<String, dynamic> d) {
   final tags = (d['tags'] as List<dynamic>? ?? [])
-      .map((t) => t['label'] as String? ?? '')
+      .whereType<Map>()
+      .map((t) => t['label'] is String ? t['label'] as String : '')
+      .where((label) => label.isNotEmpty)
       .toList();
   final code = d['code'] as String? ?? '';
 
@@ -112,6 +116,8 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
   List<_CardData> _allCards = [];
   Set<String> _hiddenCodes = {}; // blocked by me + blocked me
   bool _loading = true;
+  String? _loadError;
+  StreamSubscription? _discoverySub;
   late PageController _pageController;
   int _currentIndex = 0;
 
@@ -148,17 +154,26 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
 
   Future<void> _loadAndListen() async {
     final myCode = _auth.currentCode ?? '';
-    if (myCode.isNotEmpty) {
+    if (myCode.isNotEmpty && _auth.secureAccount == null) {
       final blocked = await _fs.getBlockedCodes(myCode);
       final blockedBy = await _fs.getWhoBlockedMe(myCode);
       if (mounted) setState(() => _hiddenCodes = {...blocked, ...blockedBy});
     }
-    _fs.discoverableUsers().listen((users) {
+    if (!mounted) return;
+    _discoverySub = _fs.discoverableUsers().listen((users) {
       if (!mounted) return;
       setState(() {
         _allCards = users.map(_cardFromFirestore).toList();
         _loading = false;
+        _loadError = null;
       });
+    }, onError: (Object error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadError = 'Could not load cards: $error';
+        });
+      }
     });
   }
 
@@ -168,6 +183,7 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
 
   @override
   void dispose() {
+    _discoverySub?.cancel();
     _pageController.dispose();
     appSettings.removeListener(_onSettingsChanged);
     _searchCtrl.dispose();
@@ -228,8 +244,10 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              const Text(
-                'Write a short message about what kind of story you have in mind.',
+              Text(
+                _auth.secureAccount == null
+                    ? 'Write a short message about what kind of story you have in mind.'
+                    : 'Send a room invitation. Invitation messages are not available yet.',
                 style: TextStyle(
                   fontSize: 12,
                   color: cSmoke,
@@ -238,7 +256,7 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
                 ),
               ),
               const SizedBox(height: 20),
-              TextField(
+              if (_auth.secureAccount == null) TextField(
                 controller: msgCtrl,
                 maxLines: 4,
                 style: const TextStyle(
@@ -293,11 +311,34 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
                     child: LoreTap(
                       onTap: () async {
                         Navigator.of(context).pop();
-                        await FirestoreService().sendInterest(
-                          toCode: card.code,
-                          message: msgCtrl.text.trim(),
-                          genre: card.genre,
-                        );
+                        try {
+                          await FirestoreService().sendInterest(
+                            toCode: card.code,
+                            message: msgCtrl.text.trim(),
+                            genre: card.genre,
+                          );
+                        } on FirebaseException catch (error) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Could not send invitation: ${error.message ?? error.code}')),
+                            );
+                          }
+                          return;
+                        } on StateError catch (error) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Could not send invitation: ${error.message}')),
+                            );
+                          }
+                          return;
+                        } on ArgumentError catch (error) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Could not send invitation: ${error.message}')),
+                            );
+                          }
+                          return;
+                        }
                         sounds.play(SoundKey.interestSent);
                         if (context.mounted) {
                           if (!mounted) return;
@@ -430,6 +471,8 @@ class _CardDiscoveryScreenState extends State<CardDiscoveryScreen> {
                       strokeWidth: 1,
                     ),
                   )
+                : _loadError != null
+                ? Center(child: Text(_loadError!, style: const TextStyle(color: cEmber)))
                 : _filtered.isEmpty
                 ? const Center(
                     child: Text(

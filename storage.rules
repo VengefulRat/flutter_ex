@@ -1,0 +1,52 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function passwordUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && (request.auth.token.get('email_verified', false) == true
+          || (firestore.exists(/databases/(default)/documents/accounts_v2/$(request.auth.uid))
+            && !firestore.get(/databases/(default)/documents/accounts_v2/$(request.auth.uid)).data.keys().hasAny(['verifiedEmailAtCreation'])));
+    }
+
+    function registeredUser() {
+      return passwordUser()
+        && firestore.exists(/databases/(default)/documents/accounts_v2/$(request.auth.uid));
+    }
+
+    function member(sessionId) {
+      return registeredUser()
+        && firestore.exists(/databases/(default)/documents/sessions_v2/$(sessionId))
+        && firestore.get(/databases/(default)/documents/accounts_v2/$(request.auth.uid)).data.code
+          in firestore.get(/databases/(default)/documents/sessions_v2/$(sessionId)).data.participants;
+    }
+
+    match /sessions/{sessionId}/background.jpg {
+      allow read, write: if member(sessionId);
+    }
+
+    match /avatars/{fileName} {
+      allow read: if true;
+      allow write: if registeredUser()
+        && fileName == firestore.get(/databases/(default)/documents/accounts_v2/$(request.auth.uid)).data.code + '.jpg';
+    }
+
+    match /private_v2/{uid}/{path=**} {
+      allow read, write: if passwordUser()
+        && request.auth.uid == uid;
+    }
+
+    match /sessions_v2/{sessionId}/media/{fileName} {
+      allow read: if member(sessionId);
+      allow create: if member(sessionId)
+        && resource == null
+        && request.resource.size <= 20 * 1024 * 1024 + 28
+        && request.resource.contentType == 'application/octet-stream';
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

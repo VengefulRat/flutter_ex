@@ -16,9 +16,16 @@ class StagedRoomKeyService {
        _firestore = firestore,
        _accounts = StagedAccountService(auth: auth, firestore: firestore);
 
+  StagedRoomKeyService.production({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+  }) : _auth = auth,
+       _firestore = firestore,
+       _accounts = AccountService(auth: auth, firestore: firestore);
+
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
-  final StagedAccountService _accounts;
+  final AccountService _accounts;
   static const _server = GetOptions(source: Source.server);
 
   void _requireUser(String uid) {
@@ -86,103 +93,73 @@ class StagedRoomKeyService {
         base64.encode(ownPublic.bytes) != publicKeys[account.code]) {
       throw StateError('The unlocked identity does not match the account.');
     }
-    final roomKey = await AesGcm.with256bits().newSecretKey();
-    final generated = <String, Map<String, Object>>{};
-    for (final code in participants) {
-      generated[code] = await wrapStagedRoomKey(
-        sessionId: sessionId,
-        recipientCode: code,
-        recipientPublicKey: publicKeys[code]!,
-        roomKey: roomKey,
+    _requireUser(account.uid);
+    Future<Map<String, Map<String, dynamic>?>> readEnvelopes() async {
+      final snapshots = await Future.wait(
+        participants.map(
+          (code) => roomRef.collection('keys').doc(code).get(_server),
+        ),
       );
+      _requireUser(account.uid);
+      final values = <String, Map<String, dynamic>?>{};
+      for (final snapshot in snapshots) {
+        _requireServer(snapshot.metadata);
+        values[snapshot.id] = snapshot.data();
+      }
+      return values;
     }
 
-    _requireUser(account.uid);
-    final resolved = await _firestore
-        .runTransaction<({Map<String, dynamic>? envelope, StateError? error})>((
-          transaction,
-        ) async {
-          final bound = await transaction.get(
-            _firestore.collection('accounts_v2').doc(account.uid),
-          );
-          final currentRoom = await transaction.get(roomRef);
-          final restore = await transaction.get(
-            roomRef.collection('restore').doc('state'),
-          );
-          final currentParticipants = currentRoom.data()?['participants'];
-          if (bound.data()?['code'] != account.code ||
-              currentParticipants is! List ||
-              currentParticipants.length != 2 ||
-              !currentParticipants.toSet().containsAll(participants)) {
-            return (
-              envelope: null,
-              error: StateError('The room or account changed.'),
-            );
-          }
-          final existing = <String, DocumentSnapshot<Map<String, dynamic>>>{};
-          for (final code in participants) {
-            final profile = await transaction.get(
-              _firestore.collection('profiles_v2').doc(code),
-            );
-            if (profile.data()?['code'] != code ||
-                profile.data()?['publicKey'] != publicKeys[code]) {
-              return (
-                envelope: null,
-                error: StateError('A participant identity changed.'),
-              );
-            }
-            existing[code] = await transaction.get(
-              roomRef.collection('keys').doc(code),
-            );
-          }
-          final present = existing.values
-              .where((snapshot) => snapshot.exists)
-              .length;
-          if (present == 2) {
-            return (
-              envelope: Map<String, dynamic>.from(
-                existing[account.code]!.data()!,
-              ),
-              error: null,
-            );
-          }
-          if (present != 0) {
-            return (
-              envelope: null,
-              error: StateError('The room key envelopes are incomplete.'),
-            );
-          }
-          if (!create) {
-            return (
-              envelope: null,
-              error: StateError('The room keys have not been created.'),
-            );
-          }
-          if (restore.exists) {
-            return (
-              envelope: null,
-              error: StateError(
-                'Room keys are missing for an existing restore.',
-              ),
-            );
-          }
-          for (final code in participants) {
-            transaction.set(
-              roomRef.collection('keys').doc(code),
-              generated[code]!,
-            );
-          }
-          return (
-            envelope: Map<String, dynamic>.from(generated[account.code]!),
-            error: null,
-          );
-        });
-    if (resolved.error != null) throw resolved.error!;
+    var existing = await readEnvelopes();
+    var present = existing.values.where((value) => value != null).length;
+    if (present == 1) {
+      existing = await readEnvelopes();
+      present = existing.values.where((value) => value != null).length;
+    }
+    if (present == 1) {
+      throw StateError('The room key envelopes are incomplete.');
+    }
+    if (present == 0) {
+      if (!create) throw StateError('The room keys have not been created.');
+      final restore = await roomRef
+          .collection('restore')
+          .doc('state')
+          .get(_server);
+      _requireServer(restore.metadata);
+      _requireUser(account.uid);
+      if (restore.exists) {
+        throw StateError('Room keys are missing for an existing restore.');
+      }
+      final roomKey = await AesGcm.with256bits().newSecretKey();
+      final batch = _firestore.batch();
+      for (final code in participants) {
+        final envelope = await wrapStagedRoomKey(
+          sessionId: sessionId,
+          recipientCode: code,
+          recipientPublicKey: publicKeys[code]!,
+          roomKey: roomKey,
+        );
+        batch.set(roomRef.collection('keys').doc(code), envelope);
+      }
+      _requireUser(account.uid);
+      try {
+        await batch.commit();
+      } on FirebaseException catch (error) {
+        if (error.code != 'permission-denied') rethrow;
+        existing = await readEnvelopes();
+        if (existing.values.where((value) => value != null).length != 2) {
+          rethrow;
+        }
+      }
+      existing = await readEnvelopes();
+      if (existing.values.where((value) => value != null).length != 2) {
+        throw StateError('The room key envelopes are incomplete.');
+      }
+    }
     final result = await unwrapStagedRoomKey(
       sessionId: sessionId,
       recipientCode: account.code,
       recipientKeyPair: identity,
-      envelope: resolved.envelope!,
+      envelope: existing[account.code]!,
     );
     _requireUser(account.uid);
     return result;

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
@@ -11,7 +12,7 @@ import 'staged_account_service.dart';
 import 'staged_identity_keys.dart';
 import 'staged_notification_service.dart';
 
-/// Demo-project-only PIN unlock using a device-protected random secret.
+/// PIN unlock using a device-protected random secret.
 class StagedDeviceUnlock {
   StagedDeviceUnlock({
     required FirebaseAuth auth,
@@ -20,6 +21,21 @@ class StagedDeviceUnlock {
   }) : _auth = auth,
        _firestore = firestore,
        _accounts = StagedAccountService(auth: auth, firestore: firestore),
+       _production = false,
+       _storage =
+           storage ??
+           const FlutterSecureStorage(
+             aOptions: AndroidOptions(encryptedSharedPreferences: true),
+           );
+
+  StagedDeviceUnlock.production({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+    FlutterSecureStorage? storage,
+  }) : _auth = auth,
+       _firestore = firestore,
+       _accounts = AccountService(auth: auth, firestore: firestore),
+       _production = true,
        _storage =
            storage ??
            const FlutterSecureStorage(
@@ -28,8 +44,9 @@ class StagedDeviceUnlock {
 
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
-  final StagedAccountService _accounts;
+  final AccountService _accounts;
   final FlutterSecureStorage _storage;
+  final bool _production;
   static const _failedAttemptWindow = Duration(hours: 1);
   static const _warningAttemptCounts = {3, 5, 10};
 
@@ -78,18 +95,69 @@ class StagedDeviceUnlock {
       value: jsonEncode({'attempts': attempts, 'lastAttemptAt': now}),
     );
     if (_warningAttemptCounts.contains(attempts)) {
-      await StagedNotificationService(
-        auth: _auth,
-        firestore: _firestore,
-        accountUid: uid,
-      ).addSecurityWarning();
+      final notifications = _production
+          ? StagedNotificationService.production(
+              auth: _auth,
+              firestore: _firestore,
+              accountUid: uid,
+            )
+          : StagedNotificationService(
+              auth: _auth,
+              firestore: _firestore,
+              accountUid: uid,
+            );
+      await notifications.addSecurityWarning();
     }
   }
+
+  Future<String> _cloudPinFingerprint(String uid) async {
+    final snapshot = await _firestore
+        .collection('private_v2')
+        .doc(uid)
+        .collection('data')
+        .doc('identity')
+        .get(const GetOptions(source: Source.server));
+    if (snapshot.metadata.isFromCache || snapshot.metadata.hasPendingWrites) {
+      throw StateError('Identity changes are still syncing.');
+    }
+    final data = snapshot.data();
+    final pin = data?['pinEnvelope'];
+    if (pin is! Map<String, dynamic> ||
+        data?['publicKey'] is! String ||
+        pin['version'] != 2 ||
+        pin['salt'] is! String ||
+        pin['nonce'] is! String ||
+        pin['ciphertext'] is! String) {
+      throw StateError('Identity keys are missing or invalid.');
+    }
+    if (_currentUid() != uid) {
+      throw StateError('The signed-in account changed.');
+    }
+    return crypto.sha256
+        .convert(
+          utf8.encode(
+            jsonEncode([
+              data!['publicKey'],
+              pin['version'],
+              pin['salt'],
+              pin['nonce'],
+              pin['ciphertext'],
+            ]),
+          ),
+        )
+        .toString();
+  }
+
+  Future<bool> isEnabled() async =>
+      await _storage.read(key: _storageKey(_currentUid())) != null;
+
+  Future<String> cloudPinFingerprint() => _cloudPinFingerprint(_currentUid());
 
   /// Stores no raw private key, account password or PIN.
   Future<void> enable({
     required SimpleKeyPair identity,
     required String pin,
+    String? expectedCloudPin,
   }) async {
     final uid = _currentUid();
     final account = await _accounts.currentAccount();
@@ -110,6 +178,11 @@ class StagedDeviceUnlock {
       throw StateError('The unlocked identity does not match the account.');
     }
     final deviceSecret = await createRecoveryKey();
+    final cloudPin = _production ? await _cloudPinFingerprint(uid) : null;
+    if (_production &&
+        (expectedCloudPin == null || cloudPin != expectedCloudPin)) {
+      throw StateError('Your PIN changed while unlocking. Try again.');
+    }
     final envelope = await rewrapStagedIdentityCredentials(
       uid: uid,
       identity: identity,
@@ -122,10 +195,11 @@ class StagedDeviceUnlock {
     await _storage.write(
       key: _storageKey(uid),
       value: jsonEncode({
-        'version': 1,
+        'version': _production ? 2 : 1,
         'publicKey': publicText,
         'deviceSecret': deviceSecret,
         'envelope': envelope,
+        if (_production) 'cloudPin': cloudPin,
       }),
     );
   }
@@ -137,13 +211,19 @@ class StagedDeviceUnlock {
     if (stored == null) throw StateError('Device unlock has not been enabled.');
     final data = jsonDecode(stored);
     if (data is! Map<String, dynamic> ||
-        data.length != 4 ||
+        data.length != (_production ? 5 : 4) ||
         data['version'] is! int ||
-        data['version'] != 1 ||
+        data['version'] != (_production ? 2 : 1) ||
         data['publicKey'] is! String ||
         data['deviceSecret'] is! String ||
-        data['envelope'] is! Map<String, dynamic>) {
+        data['envelope'] is! Map<String, dynamic> ||
+        (_production && data['cloudPin'] is! String)) {
       throw const FormatException('Invalid device unlock data.');
+    }
+    if (_production && data['cloudPin'] != await _cloudPinFingerprint(uid)) {
+      throw StateError(
+        'Your PIN was changed. Use your account password and current PIN to unlock.',
+      );
     }
     final SimpleKeyPair identity;
     try {

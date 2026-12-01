@@ -6,6 +6,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'rp_story_export.dart';
 import 'rp_story_import.dart';
 import 'room_story_cipher.dart';
+import 'room_history_cache.dart';
+import 'auth_service.dart';
 import 'staged_account_service.dart';
 import 'staged_room_key_service.dart';
 import 'staged_room_post_writer.dart';
@@ -34,13 +36,24 @@ class StagedRestoreService {
        _review = StagedStoryReviewService(firestore),
        _publish = StagedStoryPublishService(firestore, functions: functions);
 
+  StagedRestoreService.forRoom({
+    required FirebaseAuth auth,
+    required FirebaseFirestore firestore,
+  }) : _auth = auth,
+       _firestore = firestore,
+       _accounts = AccountService(auth: auth, firestore: firestore),
+       _keys = StagedRoomKeyService.production(auth: auth, firestore: firestore),
+       _upload = null,
+       _review = null,
+       _publish = null;
+
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
-  final StagedAccountService _accounts;
+  final AccountService _accounts;
   final StagedRoomKeyService _keys;
-  final StagedStoryUploadService _upload;
-  final StagedStoryReviewService _review;
-  final StagedStoryPublishService _publish;
+  final StagedStoryUploadService? _upload;
+  final StagedStoryReviewService? _review;
+  final StagedStoryPublishService? _publish;
   final _cipher = RoomStoryCipher();
   static final _roomChapterNamePattern = RegExp(
     r'^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,78}[A-Za-z0-9._-])?$',
@@ -53,12 +66,14 @@ class StagedRestoreService {
     required RpStoryBackup backup,
     required Map<String, String> authorCodes,
   }) async {
+    final upload = _upload;
+    if (upload == null) throw StateError('Story restore is not available.');
     final account = await _accounts.currentAccount();
     final key = await _keys.getOrCreate(
       sessionId: sessionId,
       identity: identity,
     );
-    await _upload.stage(
+    await upload.stage(
       sessionId: sessionId,
       importerCode: account.code,
       reviewerCode: reviewerCode,
@@ -69,17 +84,21 @@ class StagedRestoreService {
   }
 
   Future<void> cancelUpload({required String sessionId}) async {
+    final upload = _upload;
+    if (upload == null) throw StateError('Story restore is not available.');
     final account = await _accounts.currentAccount();
-    await _upload.cancel(sessionId: sessionId, importerCode: account.code);
+    await upload.cancel(sessionId: sessionId, importerCode: account.code);
   }
 
   Future<StagedStoryReview> loadReview({
     required String sessionId,
     required SimpleKeyPair identity,
   }) async {
+    final review = _review;
+    if (review == null) throw StateError('Story restore is not available.');
     final account = await _accounts.currentAccount();
     final key = await _keys.load(sessionId: sessionId, identity: identity);
-    return _review.load(
+    return review.load(
       sessionId: sessionId,
       reviewerCode: account.code,
       decrypt: (cipher, iv) => _cipher.decrypt(cipher, iv, key),
@@ -87,11 +106,13 @@ class StagedRestoreService {
   }
 
   Future<void> decide(StagedStoryReview review, {required bool approve}) async {
+    final reviewService = _review;
+    if (reviewService == null) throw StateError('Story restore is not available.');
     final account = await _accounts.currentAccount();
     if (account.code != review.reviewerCode) {
       throw StateError('The signed-in account is not the review recipient.');
     }
-    await _review.decide(review, approve: approve);
+    await reviewService.decide(review, approve: approve);
   }
 
   Future<void> publish({
@@ -100,9 +121,11 @@ class StagedRestoreService {
     required RpStoryBackup backup,
     required Map<String, String> authorCodes,
   }) async {
+    final publishService = _publish;
+    if (publishService == null) throw StateError('Story restore is not available.');
     final account = await _accounts.currentAccount();
     final key = await _keys.load(sessionId: sessionId, identity: identity);
-    await _publish.publish(
+    await publishService.publish(
       sessionId: sessionId,
       importerCode: account.code,
       backup: backup,
@@ -140,12 +163,18 @@ class StagedRestoreService {
     required String sessionId,
     required SimpleKeyPair identity,
     bool includeEditVersions = false,
+    int? recentPostLimit,
+    bool reloadAllPosts = false,
+    Set<String> reconcilePostIds = const {},
   }) => _loadRoomContent(
     sessionId: sessionId,
     identity: identity,
     allowNew: true,
     includeSessionMetadata: true,
     includeEditVersions: includeEditVersions,
+    recentPostLimit: recentPostLimit,
+    reloadAllPosts: reloadAllPosts,
+    reconcilePostIds: reconcilePostIds,
   );
 
   Future<StagedRoomContent> _loadRoomContent({
@@ -154,6 +183,9 @@ class StagedRestoreService {
     required bool allowNew,
     required bool includeSessionMetadata,
     bool includeEditVersions = false,
+    int? recentPostLimit,
+    bool reloadAllPosts = false,
+    Set<String> reconcilePostIds = const {},
   }) async {
     final account = await _accounts.currentAccount();
     final room = _firestore.collection('sessions_v2').doc(sessionId);
@@ -203,14 +235,68 @@ class StagedRestoreService {
     final key = allowNew
         ? await _keys.getOrCreate(sessionId: sessionId, identity: identity)
         : await _keys.load(sessionId: sessionId, identity: identity);
-    final snapshot = await room.collection('posts').get(server);
+    if (recentPostLimit != null && recentPostLimit <= 0) {
+      throw ArgumentError.value(recentPostLimit, 'recentPostLimit');
+    }
+    final collection = room.collection('posts');
+    final Query<Map<String, dynamic>> postsQuery = recentPostLimit == null || reloadAllPosts
+        ? collection
+        : collection
+            .orderBy('createdAt', descending: true)
+            .limit(recentPostLimit);
+    final snapshot = await postsQuery.get(server);
     if (snapshot.metadata.isFromCache || snapshot.metadata.hasPendingWrites) {
       throw StateError('Story changes are still syncing.');
     }
+    var fetchedPosts = [
+      for (final doc in snapshot.docs) StoryPost(doc.id, doc.data()),
+    ];
+    if (recentPostLimit != null) {
+      void requireAccount() {
+        final user = _auth.currentUser;
+        if (user == null ||
+            user.isAnonymous ||
+            user.uid != account.uid ||
+            AuthService().secureAccount?.uid != account.uid ||
+            AuthService().secureIdentity != identity) {
+          throw StateError('The signed-in account changed.');
+        }
+      }
+
+      final refreshed = <StoryPost>[];
+      final removed = <String>{};
+      for (final id in reconcilePostIds) {
+        final post = await collection.doc(id).get(server);
+        if (post.metadata.isFromCache || post.metadata.hasPendingWrites) {
+          throw StateError('Story changes are still syncing.');
+        }
+        final data = post.data();
+        if (data == null) {
+          removed.add(id);
+        } else {
+          refreshed.add(StoryPost(post.id, data));
+        }
+      }
+      fetchedPosts = await RoomHistoryCache(
+        projectId: _firestore.app.options.projectId,
+        accountUid: account.uid,
+        roomId: sessionId,
+        kind: 'posts',
+        key: key,
+        requireAccount: requireAccount,
+      ).merge(
+        fetched: fetchedPosts,
+        recentLimit: recentPostLimit,
+        replaceAll: reloadAllPosts,
+        scope: '${state.$1}:${state.$2}:${state.$3}',
+        refreshed: refreshed,
+        removedIds: removed,
+      );
+    }
     final versions = <String, StagedPostVersion>{};
     if (includeEditVersions) {
-      for (final doc in snapshot.docs) {
-        final data = doc.data();
+      for (final doc in fetchedPosts) {
+        final data = doc.data;
         final revision = data['revision'] ?? 0;
         if (revision is! int ||
             revision < 0 ||
@@ -227,7 +313,7 @@ class StagedRestoreService {
       }
     }
     final posts = await decryptStoryPosts(
-      posts: [for (final doc in snapshot.docs) StoryPost(doc.id, doc.data())],
+      posts: fetchedPosts,
       decrypt: (cipher, iv) => _cipher.decrypt(cipher, iv, key),
     );
     Map<String, dynamic>? session;
@@ -282,7 +368,7 @@ class StagedRestoreService {
           throw const FormatException('Story chapter metadata is invalid.');
         }
         final chapters = importedChapters == null
-            ? <String>[]
+            ? <String>['Chapter 1']
             : importedChapters.cast<String>();
         for (final chapter in liveChapters) {
           if (!chapters.any(

@@ -507,6 +507,115 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
     );
   }
 
+  Future<void> _openRealRoom() async {
+    final identity = _unlockedIdentity;
+    if (identity == null ||
+        _busy ||
+        _invalidated ||
+        _needsRefresh ||
+        _hasDraft ||
+        _editingPost != null) {
+      return;
+    }
+    final user = widget.auth.currentUser;
+    if (user == null || user.isAnonymous || user.uid != widget.account.uid) {
+      _invalidate('The signed-in account changed. Return and sign in again.');
+      return;
+    }
+    if (!kDebugMode ||
+        widget.auth.app.name == '[DEFAULT]' ||
+        widget.auth.app.options.projectId != 'demo-lore-migration' ||
+        widget.auth.app.name != widget.firestore.app.name ||
+        widget.auth.app.name != widget.functions.app.name ||
+        widget.auth.app.options.projectId !=
+            widget.firestore.app.options.projectId ||
+        widget.auth.app.options.projectId !=
+            widget.functions.app.options.projectId) {
+      setState(() => _error = 'The local demo Firebase services do not match.');
+      return;
+    }
+    MigrationRoomSnapshot snapshot() => MigrationRoomSnapshot(
+      posts: List.unmodifiable(_posts!),
+      chapters: List.unmodifiable(_chapters),
+      postChapters: Map.unmodifiable(_postChapters),
+      postVersions: Map.unmodifiable(_versions),
+    );
+    final adapter = MigrationRoomAdapter(
+      auth: widget.auth,
+      accountUid: widget.account.uid,
+      initial: snapshot(),
+      refresh: () async {
+        _requireUser();
+        await _refreshPosts(identity);
+        _requireUser();
+        return snapshot();
+      },
+      send: (text, runs, chapter, quote) async {
+        _requireUser();
+        await StagedRoomPostWriter(
+          auth: widget.auth,
+          firestore: widget.firestore,
+          account: widget.account,
+          identity: identity,
+        ).addPost(
+          sessionId: widget.room.id,
+          chapter: chapter,
+          content: text,
+          contentRuns: runs == null ? null : encodeEditorRuns(runs),
+          quotedPostId: quote?.id,
+          quotedContent: quote == null ? null : _quoteExcerpt(quote.content),
+          quotedAuthor: quote == null
+              ? null
+              : quote.characterName ?? quote.author,
+        );
+        _requireUser();
+      },
+      runsForEdit: _runsForEdit,
+      edit: (post, version, text, runs) async {
+        _requireUser();
+        await StagedRoomPostWriter(
+          auth: widget.auth,
+          firestore: widget.firestore,
+          account: widget.account,
+          identity: identity,
+        ).editPostIfUnchanged(
+          sessionId: widget.room.id,
+          postId: post.id,
+          version: version,
+          newContent: text,
+          contentRuns: encodeEditorRuns(runs),
+          textColor: post.textColor,
+        );
+        _requireUser();
+      },
+      delete: (post, version) async {
+        _requireUser();
+        await StagedRoomPostWriter(
+          auth: widget.auth,
+          firestore: widget.firestore,
+          account: widget.account,
+          identity: identity,
+        ).deletePostIfUnchanged(
+          sessionId: widget.room.id,
+          postId: post.id,
+          version: version,
+        );
+        _requireUser();
+      },
+      openOoc: _openOocChat,
+    );
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => RPRoomScreen.migration(
+          sessionId: widget.room.id,
+          title: _sessionMetadata['title'] as String? ?? '',
+          migration: adapter,
+        ),
+      ),
+    );
+    if (mounted && !_invalidated) await _refresh();
+  }
+
   String _quoteExcerpt(String content) =>
       content.length > 100 ? content.substring(0, 100) : content;
 
@@ -935,6 +1044,20 @@ class _StagedPublishedStoryDemoState extends State<StagedPublishedStoryDemo> {
                                 ),
                               ),
                             if (posts != null) ...[
+                              OutlinedButton(
+                                key: const ValueKey('open-real-migration-room'),
+                                onPressed:
+                                    _busy ||
+                                        _needsRefresh ||
+                                        _hasDraft ||
+                                        _editingPost != null ||
+                                        _invalidated
+                                    ? null
+                                    : _openRealRoom,
+                                child: const Text(
+                                  'Open real room (local test)',
+                                ),
+                              ),
                               if (_sessionMetadata['title']
                                   case final String title)
                                 Text(

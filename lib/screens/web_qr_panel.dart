@@ -79,10 +79,10 @@ class WebQRPanelState extends State<WebQRPanel> {
 
     final result = await _auth.loginWeb(code);
     if (!mounted) return;
-    if (!result.success) {
+    if (!result.pinRequired) {
       setState(() {
         _loggingIn = false;
-        _error = 'Code not found. Check and try again.';
+        _error = result.errorMessage ?? 'Code not found. Check and try again.';
       });
       return;
     }
@@ -105,56 +105,12 @@ class WebQRPanelState extends State<WebQRPanel> {
       _error = null;
     });
 
-    if (_auth.currentCode != _userCode) {
-      final result = await _auth.loginWeb(_userCode);
-      if (!mounted) return;
-      if (!result.success) {
-        setState(() {
-          _loggingIn = false;
-          _error = 'Could not find account.';
-        });
-        return;
-      }
-    }
-
-    // Verify the PIN against the server FIRST. This is what enforces the
-    // attempt counter and lockout after 5 wrong tries, and it fires
-    // security notifications when someone is hammering the account.
-    // Skipping this (as the old code did) meant the web flow had no
-    // rate limit at all — an attacker could try PINs forever.
-    final verification = await _auth.verifyPinRemote(_userCode, pin);
+    final result = await _auth.completeLoginWithPin(code: _userCode, pin: pin);
     if (!mounted) return;
-
-    if (verification.isLocked) {
-      await _auth.signOut();
-      if (!mounted) return;
+    if (!result.success) {
       setState(() {
         _loggingIn = false;
-        _error = 'Account locked. Try again in a few minutes.';
-      });
-      return;
-    }
-
-    if (!verification.success) {
-      final remaining = verification.attemptsRemaining;
-      setState(() {
-        _loggingIn = false;
-        _error = remaining > 0
-            ? 'Incorrect PIN. $remaining attempt${remaining == 1 ? '' : 's'} remaining.'
-            : (verification.error ?? 'Incorrect PIN.');
-      });
-      return;
-    }
-
-    // PIN is verified by the server. Now actually load the crypto key.
-    final unlocked = await _auth.unlockWithPin(pin);
-    if (!mounted) return;
-    if (!unlocked) {
-      await _auth.signOut();
-      if (!mounted) return;
-      setState(() {
-        _loggingIn = false;
-        _error = 'Could not unlock. Try again.';
+        _error = result.errorMessage ?? 'Could not sign in.';
       });
       return;
     }
