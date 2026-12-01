@@ -733,6 +733,11 @@ void main() {
     await tester.tap(find.text('Stage backup for review'));
     await waitFor('The password or PIN is incorrect.');
     await tester.enterText(find.widgetWithText(TextField, 'PIN'), '123456');
+    await tester.scrollUntilVisible(
+      find.widgetWithText(TextField, 'Account password'),
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.enterText(
       find.widgetWithText(TextField, 'Account password'),
       'emulator-password',
@@ -1299,9 +1304,9 @@ void main() {
     final chapterTwo = find.widgetWithText(ChoiceChip, 'Chapter 2');
     await tester.ensureVisible(chapterTwo);
     expect(tester.widget<ChoiceChip>(chapterTwo).selected, isTrue);
-    final chapterOne = find.widgetWithText(ChoiceChip, 'Chapter 1');
-    await tester.ensureVisible(chapterOne);
-    await tester.tap(chapterOne);
+    final prelude = find.widgetWithText(ChoiceChip, 'Prelude');
+    await tester.ensureVisible(prelude);
+    await tester.tap(prelude);
     await tester.pumpAndSettle();
 
     final editor = tester.state<SuperEditorBoxState>(
@@ -1321,6 +1326,19 @@ void main() {
     await tester.tap(quoteAlice);
     await tester.pumpAndSettle();
     expect(find.textContaining('Replying to Alice'), findsOneWidget);
+    final chapterOne = find.widgetWithText(ChoiceChip, 'Chapter 1');
+    await tester.scrollUntilVisible(
+      chapterOne,
+      -120,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView).first,
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.tap(chapterOne);
+    await tester.pumpAndSettle();
     editor.setText('  ');
     await tester.pump();
     await tester.pump();
@@ -1513,10 +1531,12 @@ void main() {
     await tester.scrollUntilVisible(
       unsupportedEdit,
       120,
-      scrollable: find.descendant(
-        of: find.byType(ListView).first,
-        matching: find.byType(Scrollable),
-      ),
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView).first,
+            matching: find.byType(Scrollable),
+          )
+          .first,
     );
     await tester.pumpAndSettle();
     await tester.tap(unsupportedEdit);
